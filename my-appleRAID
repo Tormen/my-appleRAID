@@ -4224,6 +4224,20 @@ selftest_should_run() {
     return 0
 }
 
+# selftest_start <short|long> <disk> <smartctl command> <sentinel>: start one
+# self-test and record the ATTEMPT in the sentinel, whatever smartctl answers.
+# smartctl's exit bits 3-7 report the disk's own state (error log, failed past
+# tests), so a test that did start can exit non-zero; and one that did not is
+# retried in the next window, not on every pass of SELFTEST_HOUR.
+selftest_start() {
+    _ss_kind=$1; _ss_d=$2; _ss_sc=$3; _ss_sentinel=$4
+    touch "$_ss_sentinel"
+    $_ss_sc -t "$_ss_kind" "/dev/$_ss_d" > /dev/null 2>&1
+    _ss_rc=$?
+    [ "$_ss_rc" -eq 0 ] \
+        || log_warn "smartctl -t $_ss_kind on $_ss_d: rc $_ss_rc -- not retried before the next $_ss_kind window"
+}
+
 run_selftests() {
     if ! command -v smartctl >/dev/null 2>&1; then
         # Already reported by smart_should_run - don't double-log, just
@@ -4244,13 +4258,13 @@ run_selftests() {
 
         if selftest_should_run "${SELFTEST_SHORT_SCHEDULE:-never}" "$short_sentinel"; then
             log_info "Starting SHORT self-test on $d"
-            $sc -t short "$dev" >/dev/null 2>&1 && touch "$short_sentinel"
+            selftest_start short "$d" "$sc" "$short_sentinel"
         else
             log_debug "  $d: short self-test not due (schedule=${SELFTEST_SHORT_SCHEDULE:-never})"
         fi
         if selftest_should_run "${SELFTEST_LONG_SCHEDULE:-daily}" "$long_sentinel"; then
             log_info "Starting LONG self-test on $d (runs in background, ~1.4 h per 1 TB at sustained ~200 MB/s)"
-            $sc -t long "$dev" >/dev/null 2>&1 && touch "$long_sentinel"
+            selftest_start long "$d" "$sc" "$long_sentinel"
         else
             log_debug "  $d: long self-test not due (schedule=${SELFTEST_LONG_SCHEDULE:-weekly})"
         fi
@@ -10845,6 +10859,35 @@ MOUNT_EOF
     return 0
 }
 
+# ada 2026-12-09: 'Starting SHORT self-test' for the same disk on every pass
+# of SELFTEST_HOUR (~70 s), because a non-zero smartctl left no sentinel.
+# Three passes in the hour, smartctl answering rc 0 and rc 4: each test is
+# started once.
+t_selftest_started_once_per_window() {
+    echo " >>> ada 2026-12-09: a self-test starts once per window, a failing smartctl included"
+    for _tst_rc in 0 4; do
+        rm -rf "$_T/st"; mkdir -p "$_T/st"
+        # shellcheck disable=SC2329  # the stubs are called by the function under test
+        (
+            STATE_DIR="$_T/st"; LOG_FILE="$_T/st/log"; LOG_LEVEL=info
+            SELFTEST_HOUR=3; SELFTEST_SHORT_SCHEDULE=daily; SELFTEST_LONG_SCHEDULE=weekly
+            resolve_monitored_disks() { echo null; }
+            smart_cmd() { echo smartctl; }
+            smartctl() { printf '%s\n' "$*" >> "$_T/st/calls"; return "$_tst_rc"; }
+            date() { case "$1" in +%H) echo 03 ;; *) command date "$@" ;; esac; }
+            run_selftests; run_selftests; run_selftests
+        ) 2> /dev/null
+        _tst_s=$(_t_count "-t short /dev/null" "$_T/st/calls")
+        _tst_l=$(_t_count "-t long /dev/null" "$_T/st/calls")
+        _tst_log=$(grep -c "Starting SHORT self-test on null" "$_T/st/log")
+        _t_check "smartctl rc $_tst_rc: short started once in 3 passes [$_tst_s]" [ "$_tst_s" -eq 1 ]
+        _t_check "smartctl rc $_tst_rc: long started once in 3 passes [$_tst_l]" [ "$_tst_l" -eq 1 ]
+        _t_check "smartctl rc $_tst_rc: 'Starting SHORT' logged once [$_tst_log]" [ "$_tst_log" -eq 1 ]
+    done
+    _t_check "smartctl rc 4: its rc is in the log [$(grep -c 'smartctl -t short on null: rc 4' "$_T/st/log")]" \
+        _t_grep "smartctl -t short on null: rc 4" "$_T/st/log"
+}
+
 cmd_run_tests() {
     _T_SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")
     [ -x "$_T_SELF" ] || die "run-tests: cannot locate self at $_T_SELF"
@@ -10872,7 +10915,8 @@ STUB_EOF
                  t_daemon_needs_root t_err_calls_name_a_code t_problem_recorded_once \
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
-                 t_optsets_prompt_tab t_diskid_cache_hygiene t_volume_wedge_caught_live; do
+                 t_optsets_prompt_tab t_diskid_cache_hygiene t_volume_wedge_caught_live \
+                 t_selftest_started_once_per_window; do
         case "$_rt_t" in *"${1:-}"*) "$_rt_t"; _rt_ran=$((_rt_ran + 1)) ;; esac
     done
     [ "$_rt_ran" -gt 0 ] || _t_fail "no test name holds '${1:-}'"
