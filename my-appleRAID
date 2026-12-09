@@ -1044,6 +1044,10 @@ cfg_set_defaults() {
     MISSING_DISK_SEVERITY=crit             # warn|crit
     MISSING_DISK_GRACE_PERIOD=5m           # debounce transient disappearance
 
+    # --- Volume answers ---
+    PROBE_VOLUMES="all"                    # "all"=local volumes under /Volumes | comma-list of mountpoints | "" (disabled)
+    PROBE_TIMEOUT=10                       # a volume that lists no root within this is hung (crit + capture)
+
     # --- Optional disk sets (SETs of GROUPs of DISKs) ---
     # Built for ROTATING EXTRA BACKUP DISK SETS (off-site rotation),
     # supporting multiple independent rotation pools in parallel.
@@ -1247,6 +1251,7 @@ _EOF
     LAUNCHD_INTERVAL=$(parse_duration "$LAUNCHD_INTERVAL" "LAUNCHD_INTERVAL")
     MISSING_SET_GRACE_PERIOD=$(parse_duration "$MISSING_SET_GRACE_PERIOD" "MISSING_SET_GRACE_PERIOD")
     MISSING_DISK_GRACE_PERIOD=$(parse_duration "$MISSING_DISK_GRACE_PERIOD" "MISSING_DISK_GRACE_PERIOD")
+    PROBE_TIMEOUT=$(parse_duration "$PROBE_TIMEOUT" "PROBE_TIMEOUT")
     OPTIONAL_DISK_SET_GRACE_PERIOD=$(parse_duration "${OPTIONAL_DISK_SET_GRACE_PERIOD:-300}" "OPTIONAL_DISK_SET_GRACE_PERIOD")
     AUTO_BASELINE_GRACE_PERIOD=$(parse_duration "$AUTO_BASELINE_GRACE_PERIOD" "AUTO_BASELINE_GRACE_PERIOD")
     return 0
@@ -2852,13 +2857,17 @@ _sweep_stale_state_health() {
     }
 
     # 2. Ephemeral per-tick scratch files not owned by the current tick.
-    for _f in "$STATE_DIR"/seen.?????? "$STATE_DIR"/.diskid-cache.* "$STATE_DIR"/.health-runlog.*; do
+    for _f in "$STATE_DIR"/seen.?????? "$STATE_DIR"/.diskid-cache.* "$STATE_DIR"/.health-runlog.* \
+              "$STATE_DIR"/.probe.* "$STATE_DIR"/.rawread.*; do
         [ -f "$_f" ] || continue
         case "$_f" in
             "${SEEN_HASHES_FILE:-/dev/null/never}"|\
             "${_DISKID_CACHE_FILE:-/dev/null/never}"|\
             "${HEALTH_RUN_LOG:-/dev/null/never}") continue ;;
         esac
+        # A probe still hanging keeps its files while volume-probes holds it.
+        awk -F'|' -v f="${_f%.rc}" '$4 == f { k = 1 } END { exit !k }' \
+            "$STATE_DIR/volume-probes" 2>/dev/null && continue
         if rm -f "$_f" 2>/dev/null; then
             log_debug "sweep: removed orphaned tick scratch $_f"
             _swept=$((_swept + 1))
@@ -4249,6 +4258,254 @@ run_selftests() {
 }
 
 # ----------------------------------------------------------------------
+# Volume answers: does every local volume still list its root?
+#
+# A volume can stop answering while diskutil, the RAID state and the
+# kernel log all look fine (ada, 2026-12-09 18:35: every external volume
+# hung at once, `ls` never returned, processes sat in state U). The
+# probe lists each volume's root in the background and never waits on
+# one past PROBE_TIMEOUT: a process stuck in the kernel cannot be
+# killed, so a hung probe is left where it is, recorded in
+# $STATE_DIR/volume-probes, and the next pass reuses it instead of
+# piling up a new one. On a NEW hang, one capture of what the machine
+# is doing goes to $STATE_DIR/wedge/<stamp>/ while it still hangs.
+# ----------------------------------------------------------------------
+_PROBE_LS="ls"
+
+# The volumes PROBE_VOLUMES names, one mountpoint per line: "all" reads
+# the mount table (local, under /Volumes, not nobrowse); a comma-list is
+# taken as given; "" probes nothing.
+probe_volume_list() {
+    case "${PROBE_VOLUMES:-}" in
+        '') ;;
+        all|auto)
+            mount | sed -n -E 's#^/dev/[^ ]+ on (/Volumes/.+) \(([^)]*)\)$#\2|\1#p' \
+                | awk '{ o = $0; sub(/\|.*/, "", o); mp = $0; sub(/^[^|]*\|/, "", mp)
+                         if (o ~ /(^|, )local(,|$)/ && o !~ /nobrowse/) print mp }'
+            ;;
+        *) printf '%s\n' "$PROBE_VOLUMES" | tr ',' '\n' \
+               | sed -e 's/^ *//' -e 's/ *$//' | awk 'NF > 0' ;;
+    esac
+}
+
+# Run "$@" in the background, its output into file $1; when it ends,
+# its exit status goes into "$1.rc". That file is the sign it ended:
+# `wait` would block on a process stuck in the kernel, and `ps` may be
+# refused (a sandbox). Sets _bg_pid.
+_bg_run() {
+    _bg_out=$1; shift
+    ( "$@" > "$_bg_out" 2>&1; echo "$?" > "$_bg_out.rc" ) &
+    _bg_pid=$!
+}
+
+# Kill a job of _bg_run, its command first (one stuck in the kernel
+# dies when it wakes); its .rc file is then never written.
+_bg_kill() {
+    pkill -9 -P "$1" 2>/dev/null
+    kill -9 "$1" 2>/dev/null
+}
+
+# Wait until every file of the newline-list $2 exists, or $1 seconds
+# have passed; print the ones still missing then. Never waits longer.
+_wait_bounded() {
+    _wb_n=$(( $1 * 5 ))
+    while :; do
+        _wb_left=$(printf '%s\n' "$2" | while IFS= read -r _wb_f; do
+                       [ -z "$_wb_f" ] || [ -e "$_wb_f" ] || printf '%s\n' "$_wb_f"
+                   done)
+        if [ -z "$_wb_left" ] || [ "$_wb_n" -le 0 ]; then
+            [ -z "$_wb_left" ] || printf '%s\n' "$_wb_left"
+            return 0
+        fi
+        sleep 0.2
+        _wb_n=$((_wb_n - 1))
+    done
+}
+
+# Run "$@" with its output into file $2, for at most $1 seconds; the
+# file ends with "[rc N]", or with "no answer within Ns" when it was
+# still running: then it is killed.
+_run_bounded() {
+    _rb_secs=$1; _rb_out=$2; shift 2
+    _bg_run "$_rb_out" "$@"
+    if [ -n "$(_wait_bounded "$_rb_secs" "$_rb_out.rc")" ]; then
+        _bg_kill "$_bg_pid"
+        echo "no answer within ${_rb_secs}s" >> "$_rb_out"
+    else
+        wait "$_bg_pid"
+        echo "[rc $(cat "$_rb_out.rc")]" >> "$_rb_out"
+        rm -f "$_rb_out.rc"
+    fi
+}
+
+_wedge_ps_u() {
+    ps -axo pid,user,stat,wchan,etime,command | awk 'NR == 1 || $3 ~ /U/'
+}
+
+# One raw read of 4 MB from each external physical disk, all at once,
+# each line "<disk>: [rc N] <dd's own line>" or "<disk>: no answer
+# within Ns". Below the file system: tells a stuck disk or bus from a
+# stuck volume.
+_wedge_raw_reads() {
+    _rr_disks=$(diskutil list external physical 2>/dev/null \
+                  | awk '/^\/dev\/disk[0-9]+ / { sub(/^\/dev\//, "", $1); print $1 }')
+    [ -n "$_rr_disks" ] || { echo "no external physical disk listed by diskutil"; return 0; }
+    _rr_jobs=""   # pid|disk|output file, one per line
+    for _rr_d in $_rr_disks; do
+        _rr_f=$(_mktemp_scratch "rawread") || continue
+        _bg_run "$_rr_f" dd if="/dev/r$_rr_d" of=/dev/null bs=1m count=4
+        _rr_jobs="$_rr_jobs$_bg_pid|$_rr_d|$_rr_f
+"
+    done
+    _rr_left=$(_wait_bounded "$PROBE_TIMEOUT" "$(printf '%s' "$_rr_jobs" | awk -F'|' 'NF { print $3 ".rc" }')")
+    while IFS='|' read -r _rr_pid _rr_d _rr_f; do
+        [ -n "$_rr_pid" ] || continue
+        if printf '%s\n' "$_rr_left" | grep -qxF "$_rr_f.rc"; then
+            _bg_kill "$_rr_pid"
+            echo "$_rr_d: no answer within ${PROBE_TIMEOUT}s"
+        else
+            wait "$_rr_pid"
+            echo "$_rr_d: [rc $(cat "$_rr_f.rc")] $(grep -E 'bytes|denied|rror' "$_rr_f" | tail -n 1)"
+        fi
+        rm -f "$_rr_f" "$_rr_f.rc"
+    done <<EOF
+$_rr_jobs
+EOF
+}
+
+# Capture, once, what the machine does while volumes hang: $1 is the
+# probe's result lines. Prints the capture folder, or nothing when none
+# could be made (said in the log).
+_wedge_capture() {
+    _wc_dir="$STATE_DIR/wedge/$(date +%Y-%m-%d_%H%M%S)"
+    if ! mkdir -p "$_wc_dir" 2>/dev/null; then
+        log_warn "wedge capture: cannot create $_wc_dir"
+        return 0
+    fi
+    printf '%s\n' "$1" > "$_wc_dir/volumes.txt"
+    _run_bounded 10 "$_wc_dir/ps-U.txt" _wedge_ps_u
+    if [ "$(id -u)" -eq 0 ]; then
+        _run_bounded 60 "$_wc_dir/spindump.out" spindump -notarget 5 10 -o "$_wc_dir/spindump.txt"
+    else
+        echo "skipped: spindump needs root (uid $(id -u))" > "$_wc_dir/spindump.txt"
+    fi
+    _run_bounded 10 "$_wc_dir/iostat.txt" iostat -d -c 3 -w 1
+    _run_bounded $((PROBE_TIMEOUT + 20)) "$_wc_dir/rawread.txt" _wedge_raw_reads
+    log_error "wedge capture: $_wc_dir"
+    printf '%s\n' "$_wc_dir"
+}
+
+check_volume_answers() {
+    _cv_vols=$(probe_volume_list)
+    if [ -z "$_cv_vols" ]; then
+        log_debug "Volume probe: nothing to probe (PROBE_VOLUMES='${PROBE_VOLUMES:-}')"
+        return 0
+    fi
+    _cv_rec="$STATE_DIR/volume-probes"
+    _cv_now=$(date +%s)
+    _cv_boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n -E 's/^\{ sec = ([0-9]+),.*/\1/p')
+    _cv_started=""   # pid|mp|output file, one per line
+    _cv_hung=""      # mp|seconds without an answer, one per line
+    _cv_keep=""      # the record's next content: pid|start|mp|output file
+    while IFS= read -r _cv_mp; do
+        # A probe of an earlier pass still hanging on this volume: no
+        # status written yet, alive, and started since the last boot (a
+        # pid from before a reboot is someone else's now).
+        _cv_old=$(awk -F'|' -v m="$_cv_mp" '$3 == m { print; exit }' "$_cv_rec" 2>/dev/null)
+        if [ -n "$_cv_old" ]; then
+            _cv_opid=${_cv_old%%|*}; _cv_of=${_cv_old##*|}
+            _cv_ostart=$(printf '%s' "$_cv_old" | cut -d'|' -f2)
+            if [ ! -e "$_cv_of.rc" ] && [ "$_cv_ostart" -ge "${_cv_boot:-0}" ] \
+               && kill -0 "$_cv_opid" 2>/dev/null; then
+                _cv_hung="$_cv_hung$_cv_mp|$((_cv_now - _cv_ostart))
+"
+                _cv_keep="$_cv_keep$_cv_old
+"
+                continue
+            fi
+            rm -f "$_cv_of" "$_cv_of.rc"
+        fi
+        _cv_f=$(_mktemp_scratch "probe") || { log_warn "Volume probe: no scratch file for $_cv_mp"; continue; }
+        _bg_run "$_cv_f" "$_PROBE_LS" -a -- "$_cv_mp"
+        _cv_started="$_cv_started$_bg_pid|$_cv_mp|$_cv_f
+"
+    done <<EOF
+$_cv_vols
+EOF
+    _cv_left=$(_wait_bounded "$PROBE_TIMEOUT" "$(printf '%s' "$_cv_started" | awk -F'|' 'NF { print $3 ".rc" }')")
+    _cv_results=""
+    # The lists are read on fd 3: what the loop body runs keeps its stdin.
+    while IFS='|' read -r _cv_pid _cv_mp _cv_f <&3; do
+        [ -n "$_cv_pid" ] || continue
+        if printf '%s\n' "$_cv_left" | grep -qxF "$_cv_f.rc"; then
+            # Left running, never waited on; its files stay while recorded.
+            _cv_hung="$_cv_hung$_cv_mp|$PROBE_TIMEOUT
+"
+            _cv_keep="$_cv_keep$_cv_pid|$_cv_now|$_cv_mp|$_cv_f
+"
+            continue
+        fi
+        wait "$_cv_pid"; _cv_rc=$(cat "$_cv_f.rc")
+        if [ "$_cv_rc" = "0" ]; then
+            _cv_results="$_cv_results$_cv_mp: answers [rc 0]
+"
+        elif [ -d "$_cv_mp" ]; then
+            _cv_err=$(tail -n 1 "$_cv_f")
+            _cv_results="$_cv_results$_cv_mp: cannot be listed: $_cv_err [rc $_cv_rc]
+"
+            h=$(problem_hash "volume-probe" "$_cv_mp" "error")
+            seen_add "$h"
+            handle_problem "volume-probe" "$_cv_mp" "error" "warn" \
+                "Volume '$_cv_mp' cannot be listed: $_cv_err [rc $_cv_rc]"
+        else
+            log_debug "Volume probe: $_cv_mp is gone (not mounted any more)"
+        fi
+        rm -f "$_cv_f" "$_cv_f.rc"
+    done 3<<EOF
+$_cv_started
+EOF
+    # The record holds exactly the probes still hanging; temp + rename.
+    printf '%s' "$_cv_keep" > "$_cv_rec.tmp" && mv -f "$_cv_rec.tmp" "$_cv_rec"
+    [ -n "$_cv_hung" ] || return 0
+
+    # Capture once per pass, and only when some volume is NEWLY hung.
+    _cv_new=0
+    while IFS='|' read -r _cv_mp _cv_secs; do
+        [ -n "$_cv_mp" ] || continue
+        _cv_results="$_cv_results$_cv_mp: no answer for ${_cv_secs}s
+"
+        [ -n "$(state_get "$(problem_hash "volume-hung" "$_cv_mp" "no-answer")")" ] || _cv_new=1
+    done <<EOF
+$_cv_hung
+EOF
+    _cv_body=""
+    if [ "$_cv_new" = "1" ]; then
+        _cv_cap=$(_wedge_capture "$_cv_results")
+        if [ -n "$_cv_cap" ]; then
+            _cv_body="Capture: $_cv_cap
+
+Volumes:
+$_cv_results
+Processes in state U (ps):
+$(head -n 40 "$_cv_cap/ps-U.txt")
+
+Raw reads of the external disks:
+$(cat "$_cv_cap/rawread.txt")"
+        fi
+    fi
+    while IFS='|' read -r _cv_mp _cv_secs <&3; do
+        [ -n "$_cv_mp" ] || continue
+        log_warn "Volume '$_cv_mp': no answer for ${_cv_secs}s (ls -a)"
+        h=$(problem_hash "volume-hung" "$_cv_mp" "no-answer")
+        seen_add "$h"
+        handle_problem "volume-hung" "$_cv_mp" "no-answer" "crit" \
+            "Volume '$_cv_mp' does not answer (ls -a, PROBE_TIMEOUT ${PROBE_TIMEOUT}s)" "$_cv_body"
+    done 3<<EOF
+$_cv_hung
+EOF
+}
+
+# ----------------------------------------------------------------------
 # The `health` subcommand itself.
 # ----------------------------------------------------------------------
 cmd_health() {
@@ -4361,34 +4618,36 @@ cmd_health() {
         echo
     fi
 
-    [ "$_verbose_health" = "1" ] && step "Check 1/9: RAID set state (Online / Degraded / Rebuilding / Failed)"
+    [ "$_verbose_health" = "1" ] && step "Check 1/10: Volumes answer (ls -a of each in PROBE_VOLUMES within PROBE_TIMEOUT=${PROBE_TIMEOUT}s)"
+    check_volume_answers
+    [ "$_verbose_health" = "1" ] && step "Check 2/10: RAID set state (Online / Degraded / Rebuilding / Failed)"
     check_raid_sets
 
     # Enforce DEFAULT_AUTO_REBUILD policy on every monitored set.
     # Skipped if config is empty. Silent when no drift; logs an info
     # line when it actually flips a set's AutoRebuild.
     if [ -n "${DEFAULT_AUTO_REBUILD:-}" ]; then
-        [ "$_verbose_health" = "1" ] && step "Check 2/9: Enforce DEFAULT_AUTO_REBUILD=$DEFAULT_AUTO_REBUILD on every monitored set"
+        [ "$_verbose_health" = "1" ] && step "Check 3/10: Enforce DEFAULT_AUTO_REBUILD=$DEFAULT_AUTO_REBUILD on every monitored set"
         for u in $(resolve_monitored_sets 2>/dev/null); do
             enforce_default_ar_for_uuid "$u" || true
         done
     else
-        [ "$_verbose_health" = "1" ] && step "Check 2/9: AutoRebuild enforcement DISABLED (DEFAULT_AUTO_REBUILD is empty)"
+        [ "$_verbose_health" = "1" ] && step "Check 3/10: AutoRebuild enforcement DISABLED (DEFAULT_AUTO_REBUILD is empty)"
     fi
 
-    [ "$_verbose_health" = "1" ] && step "Check 3/9: Auto-baseline sets (add long-present sets to baseline)"
+    [ "$_verbose_health" = "1" ] && step "Check 4/10: Auto-baseline sets (add long-present sets to baseline)"
     check_auto_baseline_sets
-    [ "$_verbose_health" = "1" ] && step "Check 4/9: Auto-baseline disks (add long-present disks to baseline)"
+    [ "$_verbose_health" = "1" ] && step "Check 5/10: Auto-baseline disks (add long-present disks to baseline)"
     check_auto_baseline_disks
-    [ "$_verbose_health" = "1" ] && step "Check 5/9: RAID set presence (every set in REQUIRED_SETS still present?)"
+    [ "$_verbose_health" = "1" ] && step "Check 6/10: RAID set presence (every set in REQUIRED_SETS still present?)"
     check_set_presence
-    [ "$_verbose_health" = "1" ] && step "Check 6/9: Disk presence (every disk in REQUIRED_DISKS still attached?)"
+    [ "$_verbose_health" = "1" ] && step "Check 7/10: Disk presence (every disk in REQUIRED_DISKS still attached?)"
     check_disk_presence
-    [ "$_verbose_health" = "1" ] && step "Check 7/9: Optional disk sets (rule a: full-or-empty per group; rule b: at least one group fully present)"
+    [ "$_verbose_health" = "1" ] && step "Check 8/10: Optional disk sets (rule a: full-or-empty per group; rule b: at least one group fully present)"
     check_optional_disk_sets
-    [ "$_verbose_health" = "1" ] && step "Check 8/9: SMART attributes + temperature (rate-limited by SMART_POLL_INTERVAL)"
+    [ "$_verbose_health" = "1" ] && step "Check 9/10: SMART attributes + temperature (rate-limited by SMART_POLL_INTERVAL)"
     check_smart
-    [ "$_verbose_health" = "1" ] && step "Check 9/9: Scheduled SMART self-tests (short / long per SELFTEST_*_SCHEDULE)"
+    [ "$_verbose_health" = "1" ] && step "Check 10/10: Scheduled SMART self-tests (short / long per SELFTEST_*_SCHEDULE)"
     run_selftests
 
     # Detect resolved problems: anything in state file not seen this run.
@@ -4553,6 +4812,7 @@ cmd_show_config() {
         REQUIRED_SETS ALERT_ON_MISSING_SET MISSING_SET_SEVERITY MISSING_SET_GRACE_PERIOD \
         MONITOR_DISKS MONITOR_DISKS_EXCLUDE \
         REQUIRED_DISKS ALERT_ON_MISSING_DISK MISSING_DISK_SEVERITY MISSING_DISK_GRACE_PERIOD \
+        PROBE_VOLUMES PROBE_TIMEOUT \
         OPTIONAL_DISK_SETS ALERT_ON_OPTIONAL_DISK_SETS OPTIONAL_DISK_SET_SEVERITY OPTIONAL_DISK_SET_GRACE_PERIOD \
         AUTO_BASELINE_FOR_SETS_ON_CREATE AUTO_BASELINE_FOR_SETS_ON_DESTROY \
         AUTO_BASELINE_FOR_SETS_ON_HEALTH AUTO_BASELINE_FOR_DISKS_ON_HEALTH \
@@ -4798,6 +5058,23 @@ MISSING_DISK_SEVERITY=crit
 # Debounce: how long a disk must be missing before alerting.
 # Accepts duration suffixes.
 MISSING_DISK_GRACE_PERIOD=5m
+
+
+# --- Volume answers ----------------------------------------------------
+
+# Volumes whose root must list (ls -a) within PROBE_TIMEOUT. One that
+# does not is hung: crit alert, and on a NEW hang one capture into
+# STATE_DIR/wedge/<stamp>/ (processes in state U, spindump, iostat, a raw
+# read of each external disk). A probe still hanging at the next pass is
+# reused, never started again.
+#   "all"                     -> every local volume mounted under /Volumes
+#                                (not nobrowse).
+#   "/Volumes/a,/Volumes/b"   -> explicit list of mountpoints.
+#   ""                        -> disabled.
+PROBE_VOLUMES="all"
+
+# Accepts duration suffixes.
+PROBE_TIMEOUT=10
 
 
 # --- Disk identifier matching (DISK_ID_MATCH) -----------------------
@@ -10406,14 +10683,17 @@ PY_EOF
 # my-appleRAID.diskid-cache.* files in /private/tmp). Non-writable STATE_DIR
 # falls back to TMPDIR and _diskid_cache_clear removes it; _sweep_stale_state_health
 # cleans orphaned .diskid-cache.* and .health-runlog.* from crashed ticks.
+# _th_run_health [config line...]: one `health --dry-run` pass on no
+# hardware; the lines given are appended to its config. Returns its rc.
 _th_run_health() {
     TMPDIR="$_T/hyg_tmp"; export TMPDIR
     SITE_CONF="$_T/no-site.conf"
     HOME="$_T/home"
     STATE_DIR="$_T/hyg_state"; LOG_FILE="$_T/hyg_log"
     mkdir -p "$TMPDIR" "$STATE_DIR"
-    printf 'STATE_DIR="%s"\nLOG_FILE="%s"\nEMAIL_TO=""\nALARM_ENABLED=no\nSMART_CHECK_ENABLED=no\nDEFAULT_AUTO_REBUILD=""\nMONITOR_SETS=""\nREQUIRED_SETS=""\nREQUIRED_DISKS=""\nOPTIONAL_DISK_SETS=""\nALERT_ON_MISSING_SET=no\nALERT_ON_MISSING_DISK=no\nALERT_ON_OPTIONAL_DISK_SETS=no\nAUTO_BASELINE_SETS=no\nAUTO_BASELINE_DISKS=no\n' \
-        "$STATE_DIR" "$LOG_FILE" > "$_T/hyg.conf"
+    { printf 'STATE_DIR="%s"\nLOG_FILE="%s"\nEMAIL_TO=""\nALARM_ENABLED=no\nSMART_CHECK_ENABLED=no\nDEFAULT_AUTO_REBUILD=""\nMONITOR_SETS=""\nREQUIRED_SETS=""\nREQUIRED_DISKS=""\nOPTIONAL_DISK_SETS=""\nALERT_ON_MISSING_SET=no\nALERT_ON_MISSING_DISK=no\nALERT_ON_OPTIONAL_DISK_SETS=no\nAUTO_BASELINE_SETS=no\nAUTO_BASELINE_DISKS=no\nPROBE_VOLUMES=""\n' \
+        "$STATE_DIR" "$LOG_FILE"
+      [ $# -eq 0 ] || printf '%s\n' "$@"; } > "$_T/hyg.conf"
     MY_APPLERAID_CONFIG="$_T/hyg.conf"
     # Stub list_all_physical_disks / diskutil so no hardware is probed.
     list_all_physical_disks() { :; }
@@ -10469,6 +10749,100 @@ t_diskid_cache_hygiene() {
     rm -f "$_T/hyg_state/.diskid-cache.live1" "$_T/hyg_state/.health-runlog.live1"
 }
 
+# The real case: ada, 2026-12-09 ~18:35-22:10, `ls` of /Volumes/2, backup,
+# mirror_1a, mirror_1b and stuff never returned (gtimeout 5: rc 124 each),
+# while diskutil answered and health saw nothing wrong.
+t_volume_wedge_caught_live() {
+    echo " >>> ada 2026-12-09: five volumes stop answering at once -> health catches it live"
+    _tv_got=$(
+        mount() {
+            cat <<'MOUNT_EOF'
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+devfs on /dev (devfs, local, nobrowse)
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)
+/dev/disk7s1 on /Volumes/mirror_1a (apfs, local, journaled)
+/dev/disk12s1 on /Volumes/2 (apfs, local, journaled)
+/dev/disk5s1 on /Volumes/mirror_1b (apfs, local, journaled)
+/dev/disk19s1 on /Volumes/stuff (apfs, local, journaled)
+/dev/disk15s1 on /Volumes/backup (apfs, local, journaled)
+/dev/disk9s2 on /Volumes/Recovery (apfs, local, journaled, nobrowse)
+/dev/disk20s2 on /Volumes/My Disk (hfs, local, nodev, nosuid, journaled, noowners)
+//me@nas/share on /Volumes/share (smbfs, nodev, nosuid, mounted by me)
+com.bombich.ccc.transient.E615D603-1A98-4D6B-AA54-D116D04B8E37.2026-12-09-223000@/dev/disk3s5 on /private/tmp/16777230@261209223000 (apfs, local, read-only, journaled, nobrowse, protect)
+MOUNT_EOF
+        }
+        PROBE_VOLUMES=all
+        probe_volume_list | tr '\n' ','
+    )
+    _t_check "PROBE_VOLUMES=all: ada's local /Volumes mounts, no nobrowse, no network [$_tv_got]" \
+        [ "$_tv_got" = "/Volumes/mirror_1a,/Volumes/2,/Volumes/mirror_1b,/Volumes/stuff,/Volumes/backup,/Volumes/My Disk," ]
+
+    # shellcheck disable=SC2329  # the stubs are called by the function under test
+    _tv_rr=$( STATE_DIR="$_T"; PROBE_TIMEOUT=1
+              diskutil() { echo "/dev/disk99 (external, physical):"; }
+              dd() { echo "4194304 bytes transferred in 0.1 secs"; }
+              _wedge_raw_reads )
+    _t_check "raw read of a disk that answers [$_tv_rr]" \
+        [ "$_tv_rr" = "disk99: [rc 0] 4194304 bytes transferred in 0.1 secs" ]
+    # shellcheck disable=SC2329  # the stubs are called by the function under test
+    _tv_rr=$( STATE_DIR="$_T"; PROBE_TIMEOUT=1
+              diskutil() { echo "/dev/disk99 (external, physical):"; }
+              dd() { sleep 5; }
+              _wedge_raw_reads 2>/dev/null )
+    _t_check "raw read of a disk that hangs [$_tv_rr]" \
+        [ "$_tv_rr" = "disk99: no answer within 1s" ]
+
+    # Five volumes; the fake ls hangs on all of them while wedge-on exists.
+    rm -rf "$_T/hyg_tmp" "$_T/hyg_state" "$_T/vols"
+    _tv_list=""
+    for _tv_v in 2 backup mirror_1a mirror_1b stuff; do
+        mkdir -p "$_T/vols/$_tv_v"; _tv_list="$_tv_list,$_T/vols/$_tv_v"
+    done
+    printf '#!/bin/dash\n[ -e "%s" ] && sleep 20\nexec /bin/ls "$@"\n' "$_T/wedge-on" > "$_T/fake-ls"
+    chmod 755 "$_T/fake-ls"
+    : > "$_T/wedge-on"
+    _tv_pass() {
+        # shellcheck disable=SC2329  # the stubs are called by the function under test
+        ( _PROBE_LS="$_T/fake-ls"
+          iostat() { echo "iostat stub"; }
+          spindump() { echo "spindump stub"; }
+          _th_run_health "PROBE_VOLUMES=\"${_tv_list#,}\"" "PROBE_TIMEOUT=1" )
+    }
+    _tv_rows() { grep -c "does not answer" "$_T/hyg_state/state.db" 2>/dev/null; }
+    _tv_caps() { find "$_T/hyg_state/wedge" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' '; }
+
+    _tv_t0=$(date +%s); _tv_pass; _tv_rc=$?; _tv_secs=$(( $(date +%s) - _tv_t0 ))
+    _t_check "wedged pass 1: crit [rc $_tv_rc]" [ "$_tv_rc" -eq 2 ]
+    _t_check "wedged pass 1: bounded, never waits on a hung volume [${_tv_secs}s]" [ "$_tv_secs" -le 15 ]
+    _t_check "wedged pass 1: a crit row per volume [$(_tv_rows)]" [ "$(_tv_rows)" -eq 5 ]
+    _t_check "wedged pass 1: ONE capture [$(_tv_caps)]" [ "$(_tv_caps)" -eq 1 ]
+    _tv_cap=$(find "$_T/hyg_state/wedge" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1)
+    # shellcheck disable=SC2016  # the sh -c script expands $1 in the child, by design
+    _t_check "the capture holds ps-U, iostat, rawread, volumes [$(find "$_tv_cap" -type f 2>/dev/null | sed 's#.*/##' | sort | tr '\n' ' ')]" \
+        sh -c 'for f in ps-U iostat rawread volumes; do [ -s "$1/$f.txt" ] || exit 1; done' _ "$_tv_cap"
+    _t_check "the probes still hanging are recorded [$(wc -l < "$_T/hyg_state/volume-probes" | tr -d ' ') lines]" \
+        [ "$(wc -l < "$_T/hyg_state/volume-probes" | tr -d ' ')" -eq 5 ]
+    cp "$_T/hyg_state/volume-probes" "$_T/probes-1"
+
+    _tv_pass; _tv_rc=$?
+    _t_check "wedged pass 2: still crit [rc $_tv_rc]" [ "$_tv_rc" -eq 2 ]
+    _t_check "wedged pass 2: no second capture [$(_tv_caps)]" [ "$(_tv_caps)" -eq 1 ]
+    _t_check "wedged pass 2: reuses the hung probes, starts none" cmp -s "$_T/probes-1" "$_T/hyg_state/volume-probes"
+    _tv_kept=$(cut -d'|' -f4 "$_T/hyg_state/volume-probes" | while IFS= read -r _tv_f; do [ -e "$_tv_f" ] && echo x; done | wc -l | tr -d ' ')
+    _t_check "wedged pass 2: the sweep keeps the hung probes' files [$_tv_kept/5]" [ "$_tv_kept" -eq 5 ]
+
+    rm -f "$_T/wedge-on"
+    # shellcheck disable=SC2046  # a list of pids, split on purpose
+    kill $(cut -d'|' -f1 "$_T/hyg_state/volume-probes") 2>/dev/null
+    _tv_pass; _tv_rc=$?
+    _t_check "answering again: clean [rc $_tv_rc]" [ "$_tv_rc" -eq 0 ]
+    _t_check "answering again: no 'does not answer' row left [$(_tv_rows)]" [ "$(_tv_rows)" -eq 0 ]
+    _t_check "answering again: no probe recorded" [ ! -s "$_T/hyg_state/volume-probes" ]
+    # shellcheck disable=SC2046  # a list of pids, split on purpose
+    kill $(cut -d'|' -f1 "$_T/probes-1") 2>/dev/null
+    return 0
+}
+
 cmd_run_tests() {
     _T_SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")
     [ -x "$_T_SELF" ] || die "run-tests: cannot locate self at $_T_SELF"
@@ -10496,7 +10870,7 @@ STUB_EOF
                  t_daemon_needs_root t_err_calls_name_a_code t_problem_recorded_once \
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
-                 t_optsets_prompt_tab t_diskid_cache_hygiene; do
+                 t_optsets_prompt_tab t_diskid_cache_hygiene t_volume_wedge_caught_live; do
         case "$_rt_t" in *"${1:-}"*) "$_rt_t"; _rt_ran=$((_rt_ran + 1)) ;; esac
     done
     [ "$_rt_ran" -gt 0 ] || _t_fail "no test name holds '${1:-}'"
@@ -10724,8 +11098,11 @@ ${C_BOLD}COMMANDS${C_RESET}
 
   ${C_BOLD}-- Health monitoring (designed for launchd) --${C_RESET}
   ${C_CYAN}health${C_RESET} [--dry-run|--once|-v|--disk <N>]
-                              Run one monitoring pass. Checks RAID set
-                              state on every call. Runs SMART checks
+                              Run one monitoring pass. Checks on every
+                              call that each volume in PROBE_VOLUMES
+                              answers (a hang: crit + a capture in
+                              STATE_DIR/wedge/) and the RAID set
+                              state. Runs SMART checks
                               once per SMART_POLL_INTERVAL (default:
                               daily). On new/ongoing problems: plays
                               alarm (rate-limited by ALARM_INTERVAL),

@@ -509,6 +509,15 @@ never lose visibility into incidents:
 - Member → **Rebuilding** — `warn` email on first detection, then
   `REBUILD_EMAIL_INTERVAL` (default 6 h = 4×/day) recurring while
   the rebuild is in progress.
+- Volume **does not answer** — every pass lists each volume in
+  `PROBE_VOLUMES` (`all`: every local, browsable mount under `/Volumes`;
+  or a comma list; `""` turns it off) in the background, bounded by
+  `PROBE_TIMEOUT` (default 10 s). A volume still silent then is `crit`,
+  one row per volume. The first pass of a hang writes a capture to
+  `STATE_DIR/wedge/<stamp>/` (spindump, processes in state U with their
+  wait channel, iostat, a 4 MB raw read of each external member); the
+  hung `ls` is left running and recorded in `STATE_DIR/volume-probes`,
+  so the next passes reuse it instead of piling up new ones.
 - State clears (member back to Online, set back to Online) — one
   resolution email (`[appleRAID/OK] Resolved: ...`).
 
