@@ -10742,10 +10742,12 @@ t_diskid_cache_hygiene() {
         : > "$_DISKID_CACHE_FILE"; : > "$HEALTH_RUN_LOG"
         _sweep_stale_state_health
     )
-    _t_check "sweep removes orphaned .diskid-cache/.health-runlog" \
-        [ ! -e "$_T/hyg_state/.diskid-cache.stale1" ] && [ ! -e "$_T/hyg_state/.health-runlog.stale1" ]
-    _t_check "sweep preserves current tick's .diskid-cache/.health-runlog" \
-        [ -e "$_T/hyg_state/.diskid-cache.live1" ] && [ -e "$_T/hyg_state/.health-runlog.live1" ]
+    _th_stale=$(find "$_T/hyg_state" -name "*.stale1" | wc -l | tr -d " ")
+    _t_check "sweep removes orphaned .diskid-cache/.health-runlog [$_th_stale left]" \
+        sh -c '[ ! -e "$1/.diskid-cache.stale1" ] && [ ! -e "$1/.health-runlog.stale1" ]' _ "$_T/hyg_state"
+    _th_live=$(find "$_T/hyg_state" -name "*.live1" | wc -l | tr -d " ")
+    _t_check "sweep preserves current tick's .diskid-cache/.health-runlog [$_th_live/2 kept]" \
+        sh -c '[ -e "$1/.diskid-cache.live1" ] && [ -e "$1/.health-runlog.live1" ]' _ "$_T/hyg_state"
     rm -f "$_T/hyg_state/.diskid-cache.live1" "$_T/hyg_state/.health-runlog.live1"
 }
 
