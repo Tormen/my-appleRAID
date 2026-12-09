@@ -89,8 +89,9 @@ SCRIPT_NAME="$(basename "$0")"
 # SCRIPT_VERSION names the release these bytes are based on; only a release
 # commit sets it ('my-rollout release', which does not tag). SCRIPT_COMMIT is
 # baked into the file itself so deployed copies (no .git beside them) still
-# print the commit they were built from; a release writes it, and so does
-# 'stamp-version'.
+# print the commit they were built from. Only the release writes it, with the
+# commit the release builds on: a stamp folded in by 'commit --amend' would
+# name the pre-amend sha, which no clone holds.
 SCRIPT_VERSION="v8.5"
 SCRIPT_COMMIT="334a4e3"
 SCRIPT_COPYRIGHT="Copyright (C) 2026 Tormen <tormen@mail.ch>"
@@ -10931,6 +10932,39 @@ t_version_counts_from_the_release() {
         _t_grep "^my-appleRAID v8.3 (commit $_vbase, build " "$_T/v.out"
 }
 
+# horse 2026-12-09 (py/my-uhs): 'stamp-version' wrote HEAD's sha into
+# SCRIPT_COMMIT and then ran 'commit --amend', so the stamp named the
+# pre-amend sha -- no clone holds it, and --version in a fresh checkout fell
+# back to the stamp form. Only the release stamps: the commit it builds on.
+t_version_stamp_is_in_every_clone() {
+    echo " >>> horse 2026-12-09: a clone holds the stamped SCRIPT_COMMIT; 'stamp-version' amends nothing"
+    _sr="$_T/sr"
+    mkdir -p "$_sr"
+    _sg() { _sg_d=$1; shift; git -C "$_sg_d" -c user.name=t -c user.email=t@example.invalid "$@" >/dev/null 2>&1; }
+    _sg "$_sr" init -q
+    echo work > "$_sr/README"; _sg "$_sr" add README; _sg "$_sr" commit -q -m "work"
+    _sbase=$(git -C "$_sr" rev-parse --short HEAD)
+    sed -e 's/^SCRIPT_VERSION=.*/SCRIPT_VERSION="v8.5"/' -e "s/^SCRIPT_COMMIT=.*/SCRIPT_COMMIT=\"$_sbase\"/" \
+        "$_T_SELF" > "$_sr/my-appleRAID"
+    chmod 755 "$_sr/my-appleRAID"
+    _sg "$_sr" add my-appleRAID; _sg "$_sr" commit -q -m "my-appleRAID: release v8.5"
+
+    # An identity, so a command that commits could: the test is that none does.
+    env HOME="$_T/home" GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid \
+        GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid \
+        "$_sr/my-appleRAID" stamp-version > "$_T/stamp.out" 2>&1
+    # --no-local: as another host clones, reachable objects only (a local
+    # clone hard-links every object, the pre-amend commit too).
+    git clone -q --no-local "$_sr" "$_T/sc" > /dev/null 2>&1
+    _sc=$(awk -F'"' '/^SCRIPT_COMMIT=/ {print $2; exit}' "$_T/sc/my-appleRAID")
+    _t_check "the clone holds SCRIPT_COMMIT '$_sc'" \
+        git -C "$_T/sc" cat-file -e "${_sc}^{commit}"
+    _crel=$(git -C "$_T/sc" rev-parse --short HEAD)
+    env HOME="$_T/home" "$_T/sc/my-appleRAID" --version 2>&1 | awk 'NR == 1' > "$_T/v.out"
+    _t_check "...and its --version counts from the release: '$(cat "$_T/v.out")'" \
+        _t_grep "v8.5 ($_crel: the v8.5 release commit, build " "$_T/v.out"
+}
+
 cmd_run_tests() {
     _T_SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")
     [ -x "$_T_SELF" ] || die "run-tests: cannot locate self at $_T_SELF"
@@ -10960,79 +10994,13 @@ STUB_EOF
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
                  t_optsets_prompt_tab t_diskid_cache_hygiene t_volume_wedge_caught_live \
                  t_selftest_started_once_per_window t_smartctl_probe_skips_a_disk_without_serial \
-                 t_version_counts_from_the_release; do
+                 t_version_counts_from_the_release t_version_stamp_is_in_every_clone; do
         case "$_rt_t" in *"${1:-}"*) "$_rt_t"; _rt_ran=$((_rt_ran + 1)) ;; esac
     done
     [ "$_rt_ran" -gt 0 ] || _t_fail "no test name holds '${1:-}'"
 
     printf '\n%s: %d passed, %d failed [%d test(s)]\n' "$SCRIPT_NAME run-tests" "$_T_PASS" "$_T_FAIL" "$_rt_ran"
     [ "$_T_FAIL" -eq 0 ]
-}
-
-# 'stamp-version' updates the SCRIPT_COMMIT line in place to the
-# current HEAD short sha, then amends the last commit if SCRIPT_COMMIT
-# actually changed. The amend is necessary to keep the in-tree script
-# self-consistent: SCRIPT_COMMIT points at the commit it lives in.
-# Run this as the last step before deploying to ada / any host that
-# lacks a git checkout. Idempotent: a no-op if already in sync.
-cmd_stamp_version() {
-    _here=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
-    [ -n "$_here" ] || die "Cannot resolve script directory."
-    cd "$_here" || die "Cannot cd to $_here"
-    command -v git >/dev/null 2>&1 || die "git not found on PATH"
-    git rev-parse --show-toplevel >/dev/null 2>&1 \
-        || die "Not in a git repo (script dir: $_here)"
-    _self="$_here/$(basename "$0")"
-    [ -f "$_self" ] || die "Cannot locate self at: $_self"
-
-    # Refuse to stamp if the working copy has uncommitted changes
-    # OTHER than the SCRIPT_COMMIT line itself - we don't want to
-    # silently fold in unrelated edits via --amend.
-    _other_dirty=$(git diff --name-only -- ':!*' 2>/dev/null \
-                 | grep -v "^$(basename "$0")$" || true)
-    _self_dirty=$(git diff --name-only -- "$(basename "$0")" 2>/dev/null)
-    if [ -n "$_other_dirty" ]; then
-        errmsg "Working copy has uncommitted changes in OTHER files:"
-        printf '%s\n' "$_other_dirty" | sed 's/^/  /'
-        die "Commit or stash those first, then re-run stamp-version."
-    fi
-
-    # The repo may be SHARED -- other sessions commit here too -- and an amend
-    # rewrites whatever HEAD happens to be. Stamp only the commit that carries
-    # THIS file: if HEAD does not touch it, HEAD is somebody else's work.
-    [ -n "$(git show --name-only --format= HEAD -- "$(basename "$0")" 2>/dev/null)" ] \
-        || die "HEAD does not touch this file -- it is not this file's commit (commit it first; in a shared repo the amend would rewrite someone else's)."
-
-    _new_sha=$(git rev-parse --short HEAD)
-    _cur_sha=$(awk -F'"' '/^SCRIPT_COMMIT=/ {print $2; exit}' "$_self")
-    if [ "$_new_sha" = "$_cur_sha" ]; then
-        ok "SCRIPT_COMMIT already matches HEAD ($_new_sha); nothing to do."
-        return 0
-    fi
-    info "Stamping SCRIPT_COMMIT: '$_cur_sha' -> '$_new_sha'"
-    # macOS BSD sed: -i requires an extension argument. Use ''.
-    sed -i '' -e "s|^SCRIPT_COMMIT=\"[^\"]*\"|SCRIPT_COMMIT=\"$_new_sha\"|" "$_self" \
-        || die "sed -i failed on $_self"
-
-    if git diff --quiet -- "$(basename "$0")"; then
-        ok "No change after sed; the file already had '$_new_sha'."
-        return 0
-    fi
-
-    info "Amending HEAD to include the SCRIPT_COMMIT update."
-    run git add "$_self" \
-        && run git commit --amend --no-edit --no-verify \
-        || die "git amend failed"
-
-    _final_sha=$(git rev-parse --short HEAD)
-    ok "Stamped. SCRIPT_COMMIT='$_new_sha'; HEAD is now '$_final_sha'."
-    info "Note: amend rewrote HEAD's sha, so SCRIPT_COMMIT lags HEAD by 1."
-    info "This is mathematically unavoidable (a commit's sha depends on"
-    info "its content, which includes SCRIPT_COMMIT). Re-running stamp-"
-    info "version would just produce another off-by-one. On a deployed"
-    info "copy, --version shows: $SCRIPT_VERSION (commit $_new_sha, ...),"
-    info "the sha of HEAD's PARENT. Run 'git log $_new_sha..HEAD'"
-    info "to confirm the only difference is the bake itself."
 }
 
 cmd_version() {
@@ -14617,7 +14585,6 @@ _my-appleRAID() {
         'uninstall-softraid:Pre/post-flight verification for SoftRAID removal'
         'help:Show help (use help <command> for details)'
         'version:Print version, copyright, and license info'
-        'stamp-version:Bake the current git short SHA into SCRIPT_COMMIT (run before deploy)'
         'run-tests:Run the self-tests (sandboxed, stub mail sender)'
     )
 
@@ -14777,10 +14744,6 @@ main() {
         --version|-version|version)
             cmd_version
             exit 0
-            ;;
-        stamp-version)
-            cmd_stamp_version
-            exit $?
             ;;
         run-tests)
             shift
