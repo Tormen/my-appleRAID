@@ -86,18 +86,13 @@ fi
 
 SCRIPT_NAME="$(basename "$0")"
 
-# Version: bump in lockstep with the git tag.
-# SCRIPT_COMMIT is baked into the file itself so deployed copies
-# (e.g. on ada, which has no .git alongside the script) still print
-# the commit they were built from. The companion 'stamp-version'
-# subcommand updates SCRIPT_COMMIT to the current HEAD sha and
-# amends - run it as the last step before deploying.
+# SCRIPT_VERSION names the release these bytes are based on; only a release
+# commit sets it ('my-rollout release', which does not tag). SCRIPT_COMMIT is
+# baked into the file itself so deployed copies (no .git beside them) still
+# print the commit they were built from; a release writes it, and so does
+# 'stamp-version'.
 SCRIPT_VERSION="v8.5"
 SCRIPT_COMMIT="334a4e3"
-# What git said when this build was stamped: 'git describe --tags --long' --
-# <nearest tag>-<commits since it>-g<short sha>. It says whether these bytes
-# ARE that release or work on top of it, on a machine with no git.
-SCRIPT_RELEASE="v8.2-22-ga4574b0"
 SCRIPT_COPYRIGHT="Copyright (C) 2026 Tormen <tormen@mail.ch>"
 SCRIPT_LICENSE_SHORT="GPL-3.0-or-later (copyleft)"
 SCRIPT_LICENSE_URL="https://www.gnu.org/licenses/gpl-3.0.html"
@@ -10017,13 +10012,6 @@ show_subcmd_help() {
     '
 }
 
-# Compute the displayed version string. Starts from the embedded
-# SCRIPT_VERSION constant (which tracks the latest git tag); if the
-# script lives in a git checkout, append a dev-build suffix from
-# `git describe --tags --dirty` so users can tell a working-copy
-# build apart from a clean tagged release. Fails silently on systems
-# without git or outside any repo - in that case the bare embedded
-# version is shown.
 # The first 12 hex of this file's own SHA-256: the value that actually
 # identifies the bytes, so two installs are compared by running --version on
 # each and diffing.
@@ -10033,11 +10021,10 @@ _build_id() {
     printf '%s' "${_bi:-unknown}"
 }
 
-# The directory holding the REAL file, symlinks resolved. /LINKS/bin/<tool> is
+# The REAL file, symlinks resolved, as an absolute path. /LINKS/bin/<tool> is
 # a farm link into ANOTHER repo, so asking git from there answers about THAT
-# repo -- and once it has a tag of its own, this tool would report a stranger's
-# release as its own.
-_self_dir() {
+# repo -- and would report a stranger's history as this tool's.
+_self_path() {
   _sd_p=$0
   while [ -L "$_sd_p" ]; do
     _sd_t=$(readlink "$_sd_p") || break
@@ -10046,71 +10033,46 @@ _self_dir() {
       *)  _sd_p=$(dirname "$_sd_p")/$_sd_t ;;
     esac
   done
-  (cd "$(dirname "$_sd_p")" 2>/dev/null && pwd -P)
+  _sd_d=$(cd "$(dirname "$_sd_p")" 2>/dev/null && pwd -P) || return 1
+  printf '%s/%s' "$_sd_d" "$(basename "$_sd_p")"
 }
 
+# The version line: SCRIPT_VERSION, then how these bytes stand to that
+# release, with the raw values the reading rests on.
+#   v8.4 (f96e310: the v8.4 release commit, build 0a026b32339a)
+#   v8.4+2 (f96e310..6f0cfe9: 2 commit(s) past the v8.4 release, unreleased, build ...)
+#   v8.4 (commit 918120f, build ...)                  a copy with no git
+# The base is the RELEASE COMMIT -- the last commit that changed the
+# SCRIPT_VERSION line -- never the nearest tag: releases are not tagged, so a
+# tag names an older release than the number (2026-12-09: 'v8.3+27 (v8.2-27-
+# g6f0cfe9: 27 commit(s) past v8.2 ...)' right after the v8.3 release). A
+# copy with no git cannot count: it shows its stamp, SCRIPT_COMMIT.
 script_version_string() {
-    # SCRIPT_VERSION names the release these bytes are BASED on -- only a
-    # release commit sets it. Whether they ARE that release is git's own
-    # describe string, printed verbatim: <nearest tag>-<commits since
-    # it>-g<short sha>. Git first (exact in a checkout), the stamp second (a
-    # deployed copy has no git; it lags one release step, because stamping
-    # happens before the tag exists).
     _bid=$(_build_id)
-    _desc=$(git -c safe.directory='*' -C "$(_self_dir)" describe --tags --long 2>/dev/null)
-    # describe answers about WHERE this file sits, not about what it is: a copy
-    # dropped in a foreign repo gets THAT repo's tags (/LINKS/global is one, and
-    # it holds the copies my-rollout promotes). The stamped commit is the
-    # proof -- a repo that does not have it is not this tool's repo.
-    if [ -n "$_desc" ] && [ -n "$SCRIPT_COMMIT" ] \
-       && ! git -c safe.directory='*' -C "$(_self_dir)" cat-file -e "${SCRIPT_COMMIT}^{commit}" 2>/dev/null; then
-      _desc=""
+    _sp=$(_self_path)
+    _sd=$(dirname "$_sp")
+    _rel=""
+    # git answers about WHERE this file sits, not about what it is: a copy in
+    # a foreign repo (/LINKS/global holds the copies my-rollout promotes) would
+    # read THAT repo's history. The stamped commit is the proof -- a repo
+    # without it is not this tool's repo.
+    if [ -z "$SCRIPT_COMMIT" ] \
+       || git -c safe.directory='*' -C "$_sd" cat-file -e "${SCRIPT_COMMIT}^{commit}" 2>/dev/null; then
+        _rel=$(git -c safe.directory='*' -C "$_sd" log -n 1 --format=%h -G '^SCRIPT_VERSION=' -- "$(basename "$_sp")" 2>/dev/null)
     fi
-    # The stamp is a PAIR, written together: without SCRIPT_COMMIT there is no
-    # stamp to fall back to, and a lone SCRIPT_RELEASE would be a release claim
-    # nothing backs -- an unstamped file says so.
-    if [ -z "$_desc" ] && [ -n "$SCRIPT_COMMIT" ]; then _desc=$SCRIPT_RELEASE; fi
-    case "$_desc" in
-        *-*-g*)
-            _dtag="${_desc%-*-g*}"
-            _dn="${_desc%-g*}"; _dn="${_dn##*-}"
-            if [ "$_dn" = 0 ]; then
-                echo "$SCRIPT_VERSION ($_desc: the $_dtag tag, build $_bid)"
-            else
-                echo "$SCRIPT_VERSION+$_dn ($_desc: $_dn commit(s) past $_dtag, unreleased, build $_bid)"
-            fi
-            return 0 ;;
-    esac
-    _v="$SCRIPT_VERSION"
-    _sha=""
-    # SCRIPT_COMMIT (baked at stamp-version time) is AUTHORITATIVE
-    # when set. The runtime `git rev-parse` fallback is ONLY used
-    # when SCRIPT_COMMIT is empty. Earlier code consulted git
-    # unconditionally, which fired in any checkout the script's
-    # directory happened to be inside (e.g. an unrelated config repo
-    # on ada) and overwrote the bake with a wrong sha plus '-dirty'.
-    if [ -n "${SCRIPT_COMMIT:-}" ]; then
-        _sha="$SCRIPT_COMMIT"
-    elif command -v git >/dev/null 2>&1; then
-        _here=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
-        if [ -n "$_here" ] && cd "$_here" 2>/dev/null \
-                && git rev-parse --short HEAD >/dev/null 2>&1; then
-            _git_sha=$(git rev-parse --short HEAD 2>/dev/null)
-            if [ -n "$_git_sha" ]; then
-                if ! git diff --quiet 2>/dev/null \
-                   || ! git diff --cached --quiet 2>/dev/null; then
-                    _git_sha="${_git_sha}-dirty"
-                fi
-                _sha="$_git_sha"
-            fi
+    if [ -n "$_rel" ]; then
+        _head=$(git -c safe.directory='*' -C "$_sd" rev-parse --short HEAD 2>/dev/null)
+        _n=$(git -c safe.directory='*' -C "$_sd" rev-list --count "$_rel..HEAD" 2>/dev/null)
+        if [ "$_n" = 0 ]; then
+            echo "$SCRIPT_VERSION ($_rel: the $SCRIPT_VERSION release commit, build $_bid)"
+        else
+            echo "$SCRIPT_VERSION+$_n ($_rel..$_head: $_n commit(s) past the $SCRIPT_VERSION release, unreleased, build $_bid)"
         fi
-    fi
-    if [ -n "$_sha" ]; then
-        _v="$_v (commit $_sha, build $_bid)"
+    elif [ -n "$SCRIPT_COMMIT" ]; then
+        echo "$SCRIPT_VERSION (commit $SCRIPT_COMMIT, build $_bid)"
     else
-        _v="$_v (build $_bid, unstamped)"
+        echo "$SCRIPT_VERSION (build $_bid, unstamped)"
     fi
-    echo "$_v"
 }
 
 # ----------------------------------------------------------------------
@@ -10922,6 +10884,53 @@ t_smartctl_probe_skips_a_disk_without_serial() {
         _t_grep '/dev/disk0 /dev/disk4 (probed' "$_T/sp.err"
 }
 
+# ada 2026-12-09: after 'my-rollout release my-appleRAID' (v8.3, not tagged)
+# and one test commit, --version read 'v8.3+27 (v8.2-27-g6f0cfe9: 27 commit(s)
+# past v8.2, unreleased ...)' -- the number from the release, the count from
+# the last tag. A copy with no git read the stale stamp the same way.
+t_version_counts_from_the_release() {
+    echo " >>> ada 2026-12-09: --version counts from the untagged release, not the last tag"
+    _vr="$_T/vr"
+    mkdir -p "$_vr" "$_T/nogit" "$_T/fr"
+    _vg() { _vg_d=$1; shift; git -C "$_vg_d" -c user.name=t -c user.email=t@example.invalid "$@" >/dev/null 2>&1; }
+    _vv() { env HOME="$_T/home" "$1" --version 2>&1 | awk 'NR == 1' > "$_T/v.out"; }
+    _vg "$_vr" init -q
+    sed -e 's/^SCRIPT_VERSION=.*/SCRIPT_VERSION="v8.2"/' -e 's/^SCRIPT_COMMIT=.*/SCRIPT_COMMIT=""/' \
+        "$_T_SELF" > "$_vr/my-appleRAID"
+    chmod 755 "$_vr/my-appleRAID"
+    _vg "$_vr" add my-appleRAID; _vg "$_vr" commit -q -m "release v8.2"; _vg "$_vr" tag v8.2
+    echo work > "$_vr/README"; _vg "$_vr" add README; _vg "$_vr" commit -q -m "work past v8.2"
+    _vbase=$(git -C "$_vr" rev-parse --short HEAD)
+    sed -i '' -e 's/^SCRIPT_VERSION=.*/SCRIPT_VERSION="v8.3"/' \
+              -e "s/^SCRIPT_COMMIT=.*/SCRIPT_COMMIT=\"$_vbase\"/" "$_vr/my-appleRAID"
+    _vg "$_vr" commit -q -a -m "my-appleRAID: release v8.3"
+    _vrel=$(git -C "$_vr" rev-parse --short HEAD)
+
+    _vv "$_vr/my-appleRAID"
+    _t_check "at the untagged release: '$(cat "$_T/v.out")'" \
+        _t_grep "v8.3 ($_vrel: the v8.3 release commit, build " "$_T/v.out"
+
+    echo test >> "$_vr/README"; _vg "$_vr" commit -q -a -m "one test commit"
+    _vhead=$(git -C "$_vr" rev-parse --short HEAD)
+    _vv "$_vr/my-appleRAID"
+    _t_check "one commit past it: '$(cat "$_T/v.out")'" \
+        _t_grep "v8.3+1 ($_vrel..$_vhead: 1 commit(s) past the v8.3 release, unreleased, build " "$_T/v.out"
+    _t_check "...and the older tag v8.2 is no base" _t_nogrep 'v8\.2' "$_T/v.out"
+
+    cp "$_vr/my-appleRAID" "$_T/nogit/my-appleRAID"
+    _vv "$_T/nogit/my-appleRAID"
+    _t_check "a copy with no git shows its stamp: '$(cat "$_T/v.out")'" \
+        _t_grep "^my-appleRAID v8.3 (commit $_vbase, build " "$_T/v.out"
+
+    # A copy promoted into a foreign repo (/LINKS/global) is not read by it.
+    _vg "$_T/fr" init -q
+    cp "$_vr/my-appleRAID" "$_T/fr/my-appleRAID"
+    _vg "$_T/fr" add my-appleRAID; _vg "$_T/fr" commit -q -m "promote"; _vg "$_T/fr" tag v9.9
+    _vv "$_T/fr/my-appleRAID"
+    _t_check "a copy in a foreign repo shows its stamp: '$(cat "$_T/v.out")'" \
+        _t_grep "^my-appleRAID v8.3 (commit $_vbase, build " "$_T/v.out"
+}
+
 cmd_run_tests() {
     _T_SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")
     [ -x "$_T_SELF" ] || die "run-tests: cannot locate self at $_T_SELF"
@@ -10950,7 +10959,8 @@ STUB_EOF
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
                  t_optsets_prompt_tab t_diskid_cache_hygiene t_volume_wedge_caught_live \
-                 t_selftest_started_once_per_window t_smartctl_probe_skips_a_disk_without_serial; do
+                 t_selftest_started_once_per_window t_smartctl_probe_skips_a_disk_without_serial \
+                 t_version_counts_from_the_release; do
         case "$_rt_t" in *"${1:-}"*) "$_rt_t"; _rt_ran=$((_rt_ran + 1)) ;; esac
     done
     [ "$_rt_ran" -gt 0 ] || _t_fail "no test name holds '${1:-}'"
@@ -10999,12 +11009,9 @@ cmd_stamp_version() {
         ok "SCRIPT_COMMIT already matches HEAD ($_new_sha); nothing to do."
         return 0
     fi
-    # git's own spelling, kept verbatim so it can be pasted back into git
-    _new_desc=$(git describe --tags --long 2>/dev/null)
-    info "Stamping SCRIPT_COMMIT: '$_cur_sha' -> '$_new_sha'  SCRIPT_RELEASE='${_new_desc:-<no tag yet>}'"
+    info "Stamping SCRIPT_COMMIT: '$_cur_sha' -> '$_new_sha'"
     # macOS BSD sed: -i requires an extension argument. Use ''.
-    sed -i '' -e "s|^SCRIPT_COMMIT=\"[^\"]*\"|SCRIPT_COMMIT=\"$_new_sha\"|" \
-              -e "s|^SCRIPT_RELEASE=\"[^\"]*\"|SCRIPT_RELEASE=\"$_new_desc\"|" "$_self" \
+    sed -i '' -e "s|^SCRIPT_COMMIT=\"[^\"]*\"|SCRIPT_COMMIT=\"$_new_sha\"|" "$_self" \
         || die "sed -i failed on $_self"
 
     if git diff --quiet -- "$(basename "$0")"; then
@@ -11022,9 +11029,9 @@ cmd_stamp_version() {
     info "Note: amend rewrote HEAD's sha, so SCRIPT_COMMIT lags HEAD by 1."
     info "This is mathematically unavoidable (a commit's sha depends on"
     info "its content, which includes SCRIPT_COMMIT). Re-running stamp-"
-    info "version would just produce another off-by-one. Tag at the new"
-    info "HEAD; on a deployed copy, --version shows: <tag> ($_new_sha),"
-    info "the sha of the tag's PARENT. Run 'git log $_new_sha..HEAD'"
+    info "version would just produce another off-by-one. On a deployed"
+    info "copy, --version shows: $SCRIPT_VERSION (commit $_new_sha, ...),"
+    info "the sha of HEAD's PARENT. Run 'git log $_new_sha..HEAD'"
     info "to confirm the only difference is the bake itself."
 }
 
