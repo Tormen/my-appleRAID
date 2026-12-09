@@ -8754,11 +8754,12 @@ disk_mbrsig() {
 # check_disk_presence). Cosmetic paths (disks, status, --version)
 # do NOT invoke this and just degrade gracefully with empty SN columns.
 #
-# Note: the probe uses the FIRST physical disk only - we just need to
-# confirm that smartctl works AT ALL, not that it works for every disk
-# (some bridges hide SN even with root; that's a per-disk condition
-# already covered by the zero-readable-id check at baseline-write
-# time).
+# The probe asks the physical disks in turn and stops at the first
+# serial: it confirms that smartctl works AT ALL. One disk without a
+# serial is no failure -- an internal Apple SSD gives smartctl none
+# (ada's disk0, 2026-12-09), some bridges hide it even to root -- that
+# per-disk condition is the zero-readable-id check's at baseline-write
+# time.
 require_smartctl_usable() {
     _ctx="${1:-this operation}"
     if ! command -v smartctl >/dev/null 2>&1; then
@@ -8769,18 +8770,21 @@ identifiers (SN, WWN). Install with:
 
 Then re-run."
     fi
-    _probe_disk=$(list_all_physical_disks 2>/dev/null | head -1)
-    [ -n "$_probe_disk" ] || return 0
-    # Try the no-flag invocation first, then common -d types.
-    for _dt in "" "-d sat" "-d nvme" "-d usbjmicron"; do
-        # shellcheck disable=SC2086  # intentional word-split on _dt
-        if smartctl -i $_dt "/dev/$_probe_disk" </dev/null 2>/dev/null \
-            | grep -q '^Serial Number:'; then
-            return 0
-        fi
+    _probe_disks=$(list_all_physical_disks 2>/dev/null)
+    [ -n "$_probe_disks" ] || return 0
+    # Per disk: the no-flag invocation first, then common -d types.
+    for _probe_disk in $_probe_disks; do
+        for _dt in "" "-d sat" "-d nvme" "-d usbjmicron"; do
+            # shellcheck disable=SC2086  # intentional word-split on _dt
+            if smartctl -i $_dt "/dev/$_probe_disk" </dev/null 2>/dev/null \
+                | grep -q '^Serial Number:'; then
+                return 0
+            fi
+        done
     done
-    die "smartctl is installed but cannot read Serial Number from
-/dev/$_probe_disk (probed: -i, -d sat, -d nvme, -d usbjmicron).
+    # shellcheck disable=SC2086  # one word per disk
+    die "smartctl is installed but cannot read Serial Number from any
+physical disk: $(printf '/dev/%s ' $_probe_disks)(probed: -i, -d sat, -d nvme, -d usbjmicron).
 
 On macOS, smartctl requires raw-device access (root). $_ctx needs
 that to read disk identifiers used by DISK_ID_MATCH.
@@ -10888,6 +10892,36 @@ t_selftest_started_once_per_window() {
         _t_grep "smartctl -t short on null: rc 4" "$_T/st/log"
 }
 
+# ada 2026-12-09: root's health log held '[FAIL] smartctl is installed but
+# cannot read Serial Number from /dev/disk0' 68 times -- disk0, the internal
+# Apple SSD, gives smartctl no serial, and the probe asked only the first
+# physical disk, so every health pass died before its disk-presence check.
+t_smartctl_probe_skips_a_disk_without_serial() {
+    echo " >>> ada 2026-12-09: a disk without a serial does not fail the smartctl probe"
+    # shellcheck disable=SC2329  # the stubs are called by the function under test
+    _sp_probe() {
+        (
+            list_all_physical_disks() { printf 'disk0\ndisk4\n'; }
+            smartctl() {
+                echo "Model Number: stub"
+                case "$*" in *"/dev/$_sp_serial_on") echo "Serial Number:    ZX1234" ;; esac
+            }
+            require_smartctl_usable "health (disk presence check)"
+            echo "probe passed"
+        ) > "$_T/sp.out" 2> "$_T/sp.err"
+        _sp_rc=$?
+    }
+    _sp_serial_on=disk4; _sp_probe
+    _t_check "disk0 without serial, disk4 with: probe passes [rc $_sp_rc]" \
+        sh -c '[ "$1" -eq 0 ] && grep -q "probe passed" "$2"' _ "$_sp_rc" "$_T/sp.out"
+    _t_check "disk0 without serial, disk4 with: no [FAIL] [$(grep -c 'FAIL' "$_T/sp.err")]" \
+        _t_nogrep 'FAIL' "$_T/sp.err"
+    _sp_serial_on=none; _sp_probe
+    _t_check "no disk with a serial: probe still dies [rc $_sp_rc]" [ "$_sp_rc" -ne 0 ]
+    _t_check "no disk with a serial: the error names every disk probed" \
+        _t_grep '/dev/disk0 /dev/disk4 (probed' "$_T/sp.err"
+}
+
 cmd_run_tests() {
     _T_SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")
     [ -x "$_T_SELF" ] || die "run-tests: cannot locate self at $_T_SELF"
@@ -10916,7 +10950,7 @@ STUB_EOF
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
                  t_optsets_prompt_tab t_diskid_cache_hygiene t_volume_wedge_caught_live \
-                 t_selftest_started_once_per_window; do
+                 t_selftest_started_once_per_window t_smartctl_probe_skips_a_disk_without_serial; do
         case "$_rt_t" in *"${1:-}"*) "$_rt_t"; _rt_ran=$((_rt_ran + 1)) ;; esac
     done
     [ "$_rt_ran" -gt 0 ] || _t_fail "no test name holds '${1:-}'"
