@@ -4243,7 +4243,8 @@ run_selftests() {
         log_debug "Self-tests skipped: smartctl not in PATH"
         return 0
     fi
-    log_debug "Self-tests: short=${SELFTEST_SHORT_SCHEDULE:-daily}, long=${SELFTEST_LONG_SCHEDULE:-weekly}, hour=$(printf '%02d' "${SELFTEST_HOUR:-3}"), now=$(date '+%H'):00"
+    # The schedules' defaults are cfg_set_defaults'; an empty value is 'never'.
+    log_debug "Self-tests: short=${SELFTEST_SHORT_SCHEDULE}, long=${SELFTEST_LONG_SCHEDULE}, hour=$(printf '%02d' "${SELFTEST_HOUR:-3}"), now=$(date '+%H'):00"
     for d in $(resolve_monitored_disks); do
         dev="/dev/$d"
         [ -e "$dev" ] || continue
@@ -4252,17 +4253,17 @@ run_selftests() {
         short_sentinel="${STATE_DIR}/selftest-short-${d}"
         long_sentinel="${STATE_DIR}/selftest-long-${d}"
 
-        if selftest_should_run "${SELFTEST_SHORT_SCHEDULE:-never}" "$short_sentinel"; then
+        if selftest_should_run "$SELFTEST_SHORT_SCHEDULE" "$short_sentinel"; then
             log_info "Starting SHORT self-test on $d"
             selftest_start short "$d" "$sc" "$short_sentinel"
         else
-            log_debug "  $d: short self-test not due (schedule=${SELFTEST_SHORT_SCHEDULE:-never})"
+            log_debug "  $d: short self-test not due (schedule=${SELFTEST_SHORT_SCHEDULE})"
         fi
-        if selftest_should_run "${SELFTEST_LONG_SCHEDULE:-daily}" "$long_sentinel"; then
+        if selftest_should_run "$SELFTEST_LONG_SCHEDULE" "$long_sentinel"; then
             log_info "Starting LONG self-test on $d (runs in background, ~1.4 h per 1 TB at sustained ~200 MB/s)"
             selftest_start long "$d" "$sc" "$long_sentinel"
         else
-            log_debug "  $d: long self-test not due (schedule=${SELFTEST_LONG_SCHEDULE:-weekly})"
+            log_debug "  $d: long self-test not due (schedule=${SELFTEST_LONG_SCHEDULE})"
         fi
     done
 }
@@ -10855,6 +10856,29 @@ t_selftest_started_once_per_window() {
         _t_grep "smartctl -t short on null: rc 4" "$_T/st/log"
 }
 
+# run_selftests fell back to short 'never' / long 'daily' while its debug line
+# claimed daily / weekly: a config holding SELFTEST_LONG_SCHEDULE= started a
+# long test every day and logged 'long=weekly'. An empty schedule is 'never'
+# for both, and the log names the value used.
+t_selftest_empty_schedule_is_never() {
+    echo " >>> an empty SELFTEST_*_SCHEDULE starts no self-test, and the log says so"
+    rm -rf "$_T/se"; mkdir -p "$_T/se"; : > "$_T/se/calls"
+    # shellcheck disable=SC2329  # the stubs are called by the function under test
+    (
+        STATE_DIR="$_T/se"; LOG_FILE="$_T/se/log"; LOG_LEVEL=debug
+        SELFTEST_HOUR=3; SELFTEST_SHORT_SCHEDULE=; SELFTEST_LONG_SCHEDULE=
+        resolve_monitored_disks() { echo null; }
+        smart_cmd() { echo smartctl; }
+        smartctl() { printf '%s\n' "$*" >> "$_T/se/calls"; return 0; }
+        date() { case "$1" in +%H) echo 03 ;; *) command date "$@" ;; esac; }
+        run_selftests
+    ) 2> /dev/null
+    _tse_n=$(_t_count "-t " "$_T/se/calls")
+    _t_check "empty schedules: no self-test started [$_tse_n]" [ "$_tse_n" -eq 0 ]
+    _t_check "the log names the empty values" \
+        _t_grep "Self-tests: short=, long=, hour=03" "$_T/se/log"
+}
+
 # ada 2026-12-09: root's health log held '[FAIL] smartctl is installed but
 # cannot read Serial Number from /dev/disk0' 68 times -- disk0, the internal
 # Apple SSD, gives smartctl no serial, and the probe asked only the first
@@ -10993,7 +11017,8 @@ STUB_EOF
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
                  t_optsets_prompt_tab t_diskid_cache_hygiene t_volume_wedge_caught_live \
-                 t_selftest_started_once_per_window t_smartctl_probe_skips_a_disk_without_serial \
+                 t_selftest_started_once_per_window t_selftest_empty_schedule_is_never \
+                 t_smartctl_probe_skips_a_disk_without_serial \
                  t_version_counts_from_the_release t_version_stamp_is_in_every_clone; do
         case "$_rt_t" in *"${1:-}"*) "$_rt_t"; _rt_ran=$((_rt_ran + 1)) ;; esac
     done
