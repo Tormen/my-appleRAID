@@ -267,8 +267,9 @@ die() {
 #   040   site file failed to load
 #   041   site file: cannot tell whether it is there (a link to nothing,
 #         a folder on the way it cannot search)
+#   042   health: --cpu-budget with --disk (it goes with the monitoring pass)
 #
-# _ERR_HIGHEST=041
+# _ERR_HIGHEST=042
 # ----------------------------------------------------------------------
 err() {
     _ec_code="$1"
@@ -1129,6 +1130,8 @@ cfg_set_defaults() {
     LAUNCHD_STDOUT_LOG="$LAUNCHD_STDOUT_LOG_DEFAULT"
     LAUNCHD_STDERR_LOG="$LAUNCHD_STDERR_LOG_DEFAULT"
     LAUNCHD_INTERVAL=60
+    MY_LOAD="/LINKS/bin/my-load"           # whose CPU budget the daemon's pass
+                                           # waits in; "": the job starts at once
 }
 
 # Path of the config file actually used by this run (for show-config).
@@ -4519,9 +4522,44 @@ EOF
 # ----------------------------------------------------------------------
 # The `health` subcommand itself.
 # ----------------------------------------------------------------------
+# enter_cpu_budget <health args>: health --cpu-budget -- become `MY_LOAD run
+# --cores 0 --priority 9 "my-appleRAID health" -- <this script> health
+# <args>`, the same pid (a Full Disk Access launcher that started it keeps
+# it), so the pass waits only while my-load's CPU budget is overrun or a run
+# of priority 9+ is ahead. Returns -- the pass starts at once -- when MY_LOAD
+# is "", or with a warning when it is no program or its `budget` does not
+# answer: a RAID check is never left undone for my-load.
+enter_cpu_budget() {
+    if [ -z "${MY_LOAD:-}" ]; then
+        log_debug "MY_LOAD is \"\" -- health --cpu-budget: started at once"
+        return 0
+    fi
+    if [ ! -x "$MY_LOAD" ]; then
+        log_warn "health --cpu-budget: started at once, outside my-load's CPU budget -- cannot run $MY_LOAD: no such program"
+        return 0
+    fi
+    _eb_o=$("$MY_LOAD" budget 2>&1) && _eb_rc=0 || _eb_rc=$?
+    if [ "$_eb_rc" != 0 ]; then
+        log_warn "health --cpu-budget: started at once, outside my-load's CPU budget -- '$MY_LOAD budget' rc $_eb_rc: $(printf '%s\n' "${_eb_o:-no output}" | tail -n 1)"
+        return 0
+    fi
+    [ "$DEBUG" = 1 ] && set -- -D "$@"
+    [ "$VERBOSE" = 1 ] && set -- -V "$@"
+    _eb_self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+    log_debug "waiting in my-load's CPU budget: $MY_LOAD run --cores 0 --priority 9 '$SCRIPT_NAME health' -- $_eb_self health $*"
+    exec "$MY_LOAD" run --cores 0 --priority 9 "$SCRIPT_NAME health" -- "$_eb_self" health "$@"
+}
+
 cmd_health() {
     # Accept global -V/-D after the subcommand name.
     eval "$(parse_global_flags "$@")"
+    # --cpu-budget is taken out: the pass is started again inside the budget
+    # with the rest of its arguments.
+    cpu_budget=0
+    for _hb in "$@"; do
+        shift
+        if [ "$_hb" = --cpu-budget ]; then cpu_budget=1; else set -- "$@" "$_hb"; fi
+    done
 
     # --disk drill-down mode: short-circuit the daemon pipeline and
     # call _smart_drilldown_one for one specific physical disk. This
@@ -4541,6 +4579,7 @@ cmd_health() {
         esac
     done
     if [ "$drill_mode" = "1" ]; then
+        [ "$cpu_budget" = 0 ] || err 042 "health --cpu-budget goes with the monitoring pass, not with --disk" 2
         if [ -z "$drill_disk" ]; then
             drill_disk=$(pick_physical_disk_interactively "inspect (SMART)") || return 1
         fi
@@ -4557,6 +4596,7 @@ cmd_health() {
     if [ "$VERBOSE" = "1" ] || [ "$DEBUG" = "1" ]; then
         LOG_LEVEL=debug
     fi
+    [ "$cpu_budget" = 0 ] || enter_cpu_budget "$@"
     state_init
     seen_init
 
@@ -4834,7 +4874,8 @@ cmd_show_config() {
         EMAIL_TO EMAIL_FROM EMAIL_SENDER EMAIL_INTERVAL EMAIL_HEARTBEAT_INTERVAL \
         SMART_POLL_INTERVAL SELFTEST_SHORT_SCHEDULE SELFTEST_LONG_SCHEDULE SELFTEST_HOUR \
         STATE_DIR LOG_FILE LOG_LEVEL \
-        LAUNCHD_PLIST LAUNCHD_PROGRAM LAUNCHD_STDOUT_LOG LAUNCHD_STDERR_LOG LAUNCHD_INTERVAL
+        LAUNCHD_PLIST LAUNCHD_PROGRAM LAUNCHD_STDOUT_LOG LAUNCHD_STDERR_LOG LAUNCHD_INTERVAL \
+        MY_LOAD
     do
         eval "v=\${$k}"
         # Annotate duration-valued keys (_INTERVAL or _PERIOD suffix).
@@ -5467,6 +5508,13 @@ LAUNCHD_STDERR_LOG="$LOG_BASE_DIR/my-appleRAID.launchd.err"
 # 1m = every minute. Cheap: RAID checks are fast; SMART is rate-limited
 # internally by SMART_POLL_INTERVAL.
 LAUNCHD_INTERVAL=1m
+
+# my-load, whose CPU budget the daemon's pass waits in: install-daemon
+# writes the job as `health --cpu-budget`, which becomes `MY_LOAD run
+# --cores 0 --priority 9 "my-appleRAID health" -- <this script> health`:
+# it waits only while the budget is overrun or a run of priority 9+ is
+# ahead. "": the job runs `health` at once.
+MY_LOAD="/LINKS/bin/my-load"
 EOF
 
     chmod 644 "$path" 2>/dev/null || true
@@ -7059,6 +7107,11 @@ cmd_install_daemon() {
     stdout_log="${LAUNCHD_STDOUT_LOG:-$LAUNCHD_STDOUT_LOG_DEFAULT}"
     stderr_log="${LAUNCHD_STDERR_LOG:-$LAUNCHD_STDERR_LOG_DEFAULT}"
     self=$(daemon_program)
+    # The pass waits in my-load's CPU budget (health --cpu-budget) unless
+    # MY_LOAD is "".
+    budget_arg=""
+    [ -z "${MY_LOAD:-}" ] || budget_arg="
+    <string>--cpu-budget</string>"
 
     step "LaunchDaemon installation plan"
     info "Plist path:   $plist"
@@ -7068,6 +7121,11 @@ cmd_install_daemon() {
         info "Program:      $self  (LAUNCHD_PROGRAM)"
     else
         info "Program:      $self  (this script)"
+    fi
+    if [ -n "${MY_LOAD:-}" ]; then
+        info "CPU budget:   health --cpu-budget: $MY_LOAD run --cores 0 --priority 9"
+    else
+        info "CPU budget:   none, health starts at once (MY_LOAD \"\")"
     fi
     info "Stdout log:   $stdout_log"
     info "Stderr log:   $stderr_log"
@@ -7089,7 +7147,7 @@ cmd_install_daemon() {
   <key>ProgramArguments</key>
   <array>
     <string>$self</string>
-    <string>health</string>
+    <string>health</string>$budget_arg
   </array>
   <key>StartInterval</key>
   <integer>$interval</integer>
@@ -7210,6 +7268,18 @@ cmd_daemon_status() {
     ' "$plist" 2>/dev/null)
     if [ -n "$plist_interval" ] && [ "$plist_interval" != "$LAUNCHD_INTERVAL" ]; then
         warn "StartInterval in plist ($plist_interval) differs from config ($LAUNCHD_INTERVAL)"
+        stale=1
+    fi
+    if grep -qF "<string>--cpu-budget</string>" "$plist" 2>/dev/null; then
+        plist_budget=1
+    else
+        plist_budget=0
+    fi
+    if [ -n "${MY_LOAD:-}" ] && [ "$plist_budget" = 0 ]; then
+        warn "Plist runs health outside my-load's CPU budget; the config says MY_LOAD=$MY_LOAD (health --cpu-budget)"
+        stale=1
+    elif [ -z "${MY_LOAD:-}" ] && [ "$plist_budget" = 1 ]; then
+        warn "Plist runs health --cpu-budget; the config says MY_LOAD=\"\" (health at once)"
         stale=1
     fi
     if [ "$stale" = "1" ]; then
@@ -10185,8 +10255,14 @@ t_install_daemon_program() {
     _t_run "LAUNCHD_PLIST=\"$_T/new.plist\"" install-daemon
     cat "$_T/out" "$_T/err" > "$_T/all"
     _t_check "LAUNCHD_PROGRAM empty: the plist starts this script" _t_grep "<string>$_T_SELF</string>" "$_T/all"
+    _t_check "MY_LOAD set (the default): the job is health --cpu-budget" \
+        sh -c 'grep -A1 "<string>health</string>" "$1" | grep -q "<string>--cpu-budget</string>"' _ "$_T/all"
+    _t_check "...and the plan names the budget" _t_grep "CPU budget: *health --cpu-budget: .* run --cores 0 --priority 9" "$_T/all"
+    _t_run "LAUNCHD_PLIST=\"$_T/new.plist\"; MY_LOAD=\"\"" install-daemon
+    cat "$_T/out" "$_T/err" > "$_T/all"
+    _t_check "MY_LOAD \"\": the job is bare health" _t_nogrep "<string>--cpu-budget</string>" "$_T/all"
 
-    printf '<key>ProgramArguments</key>\n<array>\n<string>%s</string>\n<string>health</string>\n</array>\n<key>StartInterval</key>\n<integer>60</integer>\n' \
+    printf '<key>ProgramArguments</key>\n<array>\n<string>%s</string>\n<string>health</string>\n<string>--cpu-budget</string>\n</array>\n<key>StartInterval</key>\n<integer>60</integer>\n' \
         "$_tl" > "$_T/old.plist"
     _t_run "LAUNCHD_PLIST=\"$_T/old.plist\"; LAUNCHD_PROGRAM=\"$_tl\"" daemon-status
     cat "$_T/out" "$_T/err" > "$_T/all"
@@ -10195,6 +10271,72 @@ t_install_daemon_program() {
     cat "$_T/out" "$_T/err" > "$_T/all"
     _t_check "daemon-status: the same plist is stale once LAUNCHD_PROGRAM is empty" \
         _t_grep "In plist: *$_tl" "$_T/all"
+    _t_run "LAUNCHD_PLIST=\"$_T/old.plist\"; LAUNCHD_PROGRAM=\"$_tl\"; MY_LOAD=\"\"" daemon-status
+    cat "$_T/out" "$_T/err" > "$_T/all"
+    _t_check "daemon-status: health --cpu-budget is stale once MY_LOAD is \"\"" \
+        _t_grep "Plist runs health --cpu-budget; the config says MY_LOAD=\"\"" "$_T/all"
+    grep -v -- '--cpu-budget' "$_T/old.plist" > "$_T/bare.plist"
+    _t_run "LAUNCHD_PLIST=\"$_T/bare.plist\"; LAUNCHD_PROGRAM=\"$_tl\"" daemon-status
+    cat "$_T/out" "$_T/err" > "$_T/all"
+    _t_check "daemon-status: a bare health job is stale while MY_LOAD is set (an install before my-load)" \
+        _t_grep "Plist runs health outside my-load's CPU budget" "$_T/all"
+}
+
+# health --cpu-budget, the daemon's pass: it becomes `MY_LOAD run --cores 0
+# --priority 9 "my-appleRAID health" -- <this script> health <args>`, so it
+# waits only while the budget is overrun or a run of priority 9+ is ahead --
+# never behind a suite that merely asked first (ada 2026-12-14 18:39, load 47
+# on 18 cores, two my-rollout suites at once). When the budget does not
+# answer, or MY_LOAD is no program, the pass starts at once with a warning.
+# A fake my-load records its calls; its `run` does not start the command.
+# shellcheck disable=SC2016  # the sh -c scripts expand $1.. in the child, by design
+t_health_cpu_budget() {
+    echo " >>> health --cpu-budget: my-load run --cores 0 --priority 9"
+    _tf="$_T/fake-my-load"
+    cat > "$_tf" <<'EOF'
+#!/bin/dash
+printf '%s\n' "$*" >> "${0%/*}/calls"
+if [ "$1" = budget ] && [ -e "${0%/*}/down" ]; then
+    echo "my-load: ERROR 048: no budget" >&2
+    exit 1
+fi
+[ "$1" = budget ] && echo '{}'
+exit 0
+EOF
+    chmod +x "$_tf"
+
+    _t_run "MY_LOAD=\"$_tf\"" health --cpu-budget --dry-run
+    _t_check "budget asked first, then run [rc $_t_rc]" \
+        sh -c '[ "$1" -eq 0 ] && [ "$(sed -n 1p "$2")" = budget ]' _ "$_t_rc" "$_T/calls"
+    _t_check "...run --cores 0 --priority 9, the rest of the arguments, --cpu-budget dropped" \
+        sh -c '[ "$(sed -n 2p "$1")" = "run --cores 0 --priority 9 $3 health -- $2 health --dry-run" ]' _ "$_T/calls" "$_T_SELF" "$SCRIPT_NAME"
+    _t_check "...and the pass itself did not run here: it is run's command" \
+        _t_nogrep "SUMMARY" "$_T/out"
+
+    : > "$_T/calls"
+    _t_run "MY_LOAD=\"$_tf\"" health -V --cpu-budget --dry-run
+    _t_check "-V travels into the pass run starts" \
+        sh -c '[ "$(sed -n 2p "$1")" = "run --cores 0 --priority 9 $3 health -- $2 health -V --dry-run" ]' _ "$_T/calls" "$_T_SELF" "$SCRIPT_NAME"
+
+    : > "$_T/calls"; : > "$_T/down"
+    ( LOG_FILE=""; LOG_LEVEL=info; MY_LOAD="$_tf"; enter_cpu_budget --dry-run; echo "returned" ) > "$_T/out" 2> "$_T/err"
+    _t_check "budget does not answer: the pass starts at once" _t_grep "^returned" "$_T/out"
+    _t_check "...with a warning naming the rc and my-load's last line" \
+        _t_grep "\[warn\] health --cpu-budget: started at once, outside my-load's CPU budget -- '$_tf budget' rc 1: my-load: ERROR 048: no budget" "$_T/err"
+    _t_check "...and no run" _t_nogrep "^run" "$_T/calls"
+
+    ( LOG_FILE=""; LOG_LEVEL=info; MY_LOAD="$_T/no-such-my-load"; enter_cpu_budget --dry-run; echo "returned" ) > "$_T/out" 2> "$_T/err"
+    _t_check "MY_LOAD no program: the pass starts at once, with a warning" \
+        sh -c 'grep -q "^returned" "$1" && grep -q "cannot run .*no-such-my-load: no such program" "$2"' _ "$_T/out" "$_T/err"
+
+    : > "$_T/calls"
+    ( LOG_FILE=""; LOG_LEVEL=info; MY_LOAD=""; enter_cpu_budget --dry-run; echo "returned" ) > "$_T/out" 2> "$_T/err"
+    _t_check "MY_LOAD \"\": the pass starts at once, no warning, my-load never asked" \
+        sh -c 'grep -q "^returned" "$1" && ! grep -q "\[warn\]" "$2" && [ ! -s "$3" ]' _ "$_T/out" "$_T/err" "$_T/calls"
+
+    _t_run "MY_LOAD=\"$_tf\"" health --cpu-budget --disk 3
+    _t_check "--cpu-budget with --disk: ERROR 042 [rc $_t_rc]" \
+        sh -c '[ "$1" -eq 2 ] && grep -q "ERROR 042" "$2"' _ "$_t_rc" "$_T/err"
 }
 
 # The plist carries ONE installer comment after the DOCTYPE; comparing ignores
@@ -11012,7 +11154,7 @@ STUB_EOF
 
     # Every test, in order; a FILTER runs those whose name holds it.
     _rt_ran=0
-    for _rt_t in t_test_mail t_install_daemon_program t_install_daemon_comment \
+    for _rt_t in t_test_mail t_install_daemon_program t_health_cpu_budget t_install_daemon_comment \
                  t_daemon_needs_root t_err_calls_name_a_code t_problem_recorded_once \
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
@@ -11177,7 +11319,7 @@ ${C_BOLD}COMMANDS${C_RESET}
                               verify clean removal.
 
   ${C_BOLD}-- Health monitoring (designed for launchd) --${C_RESET}
-  ${C_CYAN}health${C_RESET} [--dry-run|--once|-v|--disk <N>]
+  ${C_CYAN}health${C_RESET} [--dry-run|--once|-v|--cpu-budget|--disk <N>]
                               Run one monitoring pass. Checks on every
                               call that each volume in PROBE_VOLUMES
                               answers (a hang: crit + a capture in
@@ -11191,6 +11333,13 @@ ${C_BOLD}COMMANDS${C_RESET}
                                 --dry-run    perform checks, no alerts
                                 --once       bypass rate limits (testing)
                                 -v           debug logging for this run
+                                --cpu-budget wait in my-load's CPU budget
+                                             first, as the daemon does:
+                                             MY_LOAD run --cores 0
+                                             --priority 9. MY_LOAD "", or
+                                             its budget not answering
+                                             (with a warning): start at
+                                             once.
                                 --disk <N>   skip the daemon pass; instead
                                              print the SMART drill-down for
                                              one disk (same as 'smart' cmd).
@@ -11233,8 +11382,10 @@ ${C_BOLD}COMMANDS${C_RESET}
                               LAUNCHD_PLIST, LAUNCHD_LABEL,
                               LAUNCHD_INTERVAL; the program it starts
                               from LAUNCHD_PROGRAM (empty: this
-                              script). Needs root; as a user it only
-                              shows the plist it would write.
+                              script). The job is health --cpu-budget,
+                              or bare health when MY_LOAD is "".
+                              Needs root; as a user it only shows the
+                              plist it would write.
   ${C_CYAN}uninstall-daemon${C_RESET}            Unload and remove the LaunchDaemon. Needs root.
   ${C_CYAN}daemon-status${C_RESET}               Diagnose the daemon: plist on disk, plist vs
                               config drift, launchd registration, last
@@ -14676,6 +14827,7 @@ _my-appleRAID() {
                         '--dry-run[Perform checks, no alerts]' \
                         '--once[Bypass rate limits (testing)]' \
                         '-v[Debug logging for this run]' \
+                        '--cpu-budget[Wait in the my-load CPU budget first, as the daemon does]' \
                         '--disk[SMART drill-down for one disk (skip daemon pass)]:disk number:'
                     ;;
                 baseline)

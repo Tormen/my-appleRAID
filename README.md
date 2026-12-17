@@ -535,6 +535,14 @@ manually run `repair`. Flip to `1` if you'd rather the kernel
 auto-rebuild silently — the daemon's emails above will still
 surface every transition.
 
+The pass waits in my-load's CPU budget first: `install-daemon` writes
+the job as `health --cpu-budget`, which becomes `MY_LOAD run --cores 0
+--priority 9 "my-appleRAID health" -- <this script> health`. It waits only
+while the budget is overrun or a run of priority 9 or more is ahead, never
+behind a test suite that merely asked first. When `MY_LOAD` is no program
+or its `budget` does not answer, the pass starts at once with a warning;
+`MY_LOAD=""` writes a bare `health` job.
+
 ---
 
 ## Where the config, the state and the logs live
