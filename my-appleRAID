@@ -7325,26 +7325,33 @@ cmd_daemon_status() {
     fi
     echo
 
-    # --- Check 5/8: log file -------------------------------------
-    step "Check 5/8: Log file"
-    if [ -n "${LOG_FILE:-}" ] && [ -f "$LOG_FILE" ]; then
-        lmtime=$(stat -f '%m' "$LOG_FILE" 2>/dev/null)
-        if [ -n "$lmtime" ]; then
-            ago=$(( $(date +%s) - lmtime ))
-            human=$(stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$LOG_FILE" 2>/dev/null)
-            info "Log: $LOG_FILE"
-            info "  Last write: $human (${ago}s ago)"
-            # If the log hasn't been touched in >2x the interval, something's
-            # probably wrong.
-            threshold=$(( LAUNCHD_INTERVAL * 2 + 30 ))
-            if [ "$ago" -gt "$threshold" ]; then
-                warn "Log hasn't been written to in ${ago}s (interval is ${LAUNCHD_INTERVAL}s)."
-                warn "The daemon may not be running. Check:"
-                warn "  tail ${LAUNCHD_STDERR_LOG:-$LAUNCHD_STDERR_LOG_DEFAULT}"
-            else
-                ok "Log activity is recent."
-            fi
+    # --- Check 5/8: last health pass + log ------------------------
+    step "Check 5/8: Last health pass"
+    # Every pass ends by rewriting health.problems.txt (0 problems too), so
+    # its mtime is when the last pass finished. The log is no such stamp: a
+    # quiet pass at LOG_LEVEL=info writes no line.
+    hpf=$(_health_problems_file)
+    pmtime=$(stat -f '%m' "$hpf" 2>/dev/null)
+    if [ -n "$pmtime" ]; then
+        ago=$(( $(date +%s) - pmtime ))
+        human=$(stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$hpf" 2>/dev/null)
+        # Older than 2x the interval: passes have stopped.
+        threshold=$(( LAUNCHD_INTERVAL * 2 + 30 ))
+        if [ "$ago" -gt "$threshold" ]; then
+            warn "Last pass ended $human (${ago}s ago, interval ${LAUNCHD_INTERVAL}s; stamp $hpf)."
+            warn "The daemon may not be running. Check:"
+            warn "  tail ${LAUNCHD_STDERR_LOG:-$LAUNCHD_STDERR_LOG_DEFAULT}"
+        else
+            ok "Last pass ended $human (${ago}s ago, interval ${LAUNCHD_INTERVAL}s; stamp $hpf)."
         fi
+    else
+        warn "No health pass recorded: $hpf is missing or unreadable."
+        warn "The daemon may not be running. Check:"
+        warn "  tail ${LAUNCHD_STDERR_LOG:-$LAUNCHD_STDERR_LOG_DEFAULT}"
+    fi
+    if [ -n "${LOG_FILE:-}" ] && [ -f "$LOG_FILE" ]; then
+        info "Log: $LOG_FILE"
+        info "  Last write: $(stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$LOG_FILE" 2>/dev/null)  (a quiet pass writes none)"
         # Last few log lines for quick visual check.
         info "Last 3 log lines:"
         tail -3 "$LOG_FILE" 2>/dev/null | sed 's/^/    /'
@@ -10282,6 +10289,37 @@ t_install_daemon_program() {
         _t_grep "Plist runs health outside my-load's CPU budget" "$_T/all"
 }
 
+# daemon-status judges the daemon by the stamp every pass writes, never by the
+# log: ada 2026-12-17 16:49, as me, said "Log hasn't been written to in 10931s
+# ... The daemon may not be running" while health.problems.txt was stamped
+# 16:51 -- a quiet pass at LOG_LEVEL=info writes no log line.
+t_daemon_status_judges_last_pass() {
+    echo " >>> daemon-status: liveness from the last pass's stamp, not the log"
+    printf '<key>ProgramArguments</key>\n<array>\n<string>%s</string>\n<string>health</string>\n<string>--cpu-budget</string>\n</array>\n<key>StartInterval</key>\n<integer>60</integer>\n' \
+        "$_T_SELF" > "$_T/ds.plist"
+    _tds_cfg="LAUNCHD_PLIST=\"$_T/ds.plist\"; LAUNCHD_INTERVAL=60"
+
+    printf '# my-appleRAID health.problems.txt\n' > "$_T/state/health.problems.txt"
+    printf 'old line\n' > "$_T/log"
+    touch -t 200001010000 "$_T/log"
+    _t_run "$_tds_cfg" daemon-status
+    cat "$_T/out" "$_T/err" > "$_T/all"
+    _t_check "fresh stamp, log years old: the last pass is recent" _t_grep "Last pass ended .*s ago" "$_T/all"
+    _t_check "...naming the stamp it judged by" _t_grep "stamp $_T/state/health.problems.txt" "$_T/all"
+    _t_check "...and no 'may not be running'" _t_nogrep "may not be running" "$_T/all"
+
+    touch "$_T/log"
+    touch -t 200001010000 "$_T/state/health.problems.txt"
+    _t_run "$_tds_cfg" daemon-status
+    cat "$_T/out" "$_T/err" > "$_T/all"
+    _t_check "stale stamp, log fresh: the daemon may not be running" _t_grep "may not be running" "$_T/all"
+
+    rm -f "$_T/state/health.problems.txt"
+    _t_run "$_tds_cfg" daemon-status
+    cat "$_T/out" "$_T/err" > "$_T/all"
+    _t_check "no stamp at all: no health pass recorded" _t_grep "No health pass recorded" "$_T/all"
+}
+
 # health --cpu-budget, the daemon's pass: it becomes `MY_LOAD run --cores 0
 # --priority 9 "my-appleRAID health" -- <this script> health <args>`, so it
 # waits only while the budget is overrun or a run of priority 9+ is ahead --
@@ -11154,7 +11192,7 @@ STUB_EOF
 
     # Every test, in order; a FILTER runs those whose name holds it.
     _rt_ran=0
-    for _rt_t in t_test_mail t_install_daemon_program t_health_cpu_budget t_install_daemon_comment \
+    for _rt_t in t_test_mail t_install_daemon_program t_daemon_status_judges_last_pass t_health_cpu_budget t_install_daemon_comment \
                  t_daemon_needs_root t_err_calls_name_a_code t_problem_recorded_once \
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
@@ -11389,7 +11427,9 @@ ${C_BOLD}COMMANDS${C_RESET}
   ${C_CYAN}uninstall-daemon${C_RESET}            Unload and remove the LaunchDaemon. Needs root.
   ${C_CYAN}daemon-status${C_RESET}               Diagnose the daemon: plist on disk, plist vs
                               config drift, launchd registration, last
-                              exit status, log recency, stderr tail,
+                              exit status, the last pass's age (from
+                              health.problems.txt), the log's last
+                              lines, stderr tail,
                               writable paths. Read-only. As a user the
                               launchd checks cannot see the job; run
                               it as root for those.
