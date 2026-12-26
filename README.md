@@ -543,6 +543,15 @@ behind a test suite that merely asked first. When `MY_LOAD` is no program
 or its `budget` does not answer, the pass starts at once with a warning;
 `MY_LOAD=""` writes a bare `health` job.
 
+A pass asks `diskutil list` and `diskutil appleRAID list` once each, at its
+start, and every check reads those two answers. A disk's identifiers
+(serial, WWN, partition UUID) are read when it is attached and kept in
+`STATE_DIR/attached-disk-ids`; the next passes read them again only for a
+disk that was re-plugged, swapped or repartitioned (its IOKit registry id
+changed), after a boot or a new version of the script, or when an identifier
+could not be read. A missing disk, a swapped one or a degraded set is
+therefore seen by the first pass that starts after it.
+
 ---
 
 ## Where the config, the state and the logs live
@@ -569,7 +578,7 @@ the search order.
 
 `my-appleRAID` runs in two distinct contexts:
 
-- **The daemon** (launchd, root) writes everything: `STATE_DIR`, `LOG_FILE` (defaults: the table above), all baseline files, the dtype cache, the problems sidecar.
+- **The daemon** (launchd, root) writes everything: `STATE_DIR`, `LOG_FILE` (defaults: the table above), all baseline files, the dtype cache, the kept disk identifiers, the problems sidecar.
 - **An interactive human** (almost always non-root) reads. `status`, `baseline`, `baseline --show`, `baseline --diff`, `report`, `smart <disk>` all need to look at what the daemon wrote — *without* needing `sudo`.
 
 The script keeps this clean with **two invariants**:

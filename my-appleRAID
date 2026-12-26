@@ -715,18 +715,111 @@ disk_size_bytes() {
 }
 
 # ----------------------------------------------------------------------
+# What diskutil lists, asked once per health pass
+#
+# Every diskutil process opens a storagekitd session, and the daemon passes
+# every minute. _snapshot_take asks once, at the start of the pass; until
+# _snapshot_clear the readers below answer from its files. Without a snapshot
+# (every other command) or with a file missing (diskutil failed) they ask
+# diskutil itself.
+# ----------------------------------------------------------------------
+_SNAPSHOT=""
+
+# Files: $_SNAPSHOT.disks  'diskutil list'
+#        $_SNAPSHOT.raid   'diskutil appleRAID list'
+#        $_SNAPSHOT.media  _media_keys
+# Called in the pass's own shell, never in a pipe or $(...): _SNAPSHOT would
+# be lost with the subshell. The media keys come first: a disk swapped in
+# between then has a key too old, never one too new for its ids.
+_snapshot_take() {
+    _SNAPSHOT=$(_mktemp_scratch snapshot) || { _SNAPSHOT=""; return 1; }
+    _media_keys > "$_SNAPSHOT.media" || rm -f "$_SNAPSHOT.media"
+    diskutil list > "$_SNAPSHOT.disks" 2>/dev/null || rm -f "$_SNAPSHOT.disks"
+    diskutil appleRAID list > "$_SNAPSHOT.raid" 2>/dev/null || rm -f "$_SNAPSHOT.raid"
+}
+
+_snapshot_clear() {
+    [ -z "$_SNAPSHOT" ] || rm -f "$_SNAPSHOT" "$_SNAPSHOT".*
+    _SNAPSHOT=""
+}
+
+# _snapshot_has <disks|raid|media>: the snapshot holds a non-empty answer.
+_snapshot_has() { [ -n "$_SNAPSHOT" ] && [ -s "$_SNAPSHOT.$1" ]; }
+
+# diskutil_list [<whole disk>]: 'diskutil list', or that disk's part of it.
+diskutil_list() {
+    if ! _snapshot_has disks; then
+        diskutil list ${1:+"/dev/$1"} 2>/dev/null
+    elif [ -z "${1:-}" ]; then
+        cat "$_SNAPSHOT.disks"
+    else
+        awk -v dev="/dev/$1" '/^\/dev\// { on = ($1 == dev) } on' "$_SNAPSHOT.disks"
+    fi
+}
+
+# appleraid_list [<set UUID>]: 'diskutil appleRAID list', or that set's block.
+appleraid_list() {
+    if ! _snapshot_has raid; then
+        diskutil appleRAID list ${1:+"$1"} 2>/dev/null
+    elif [ -z "${1:-}" ]; then
+        cat "$_SNAPSHOT.raid"
+    else
+        awk -v u="$1" '
+            /^====/ { if (hit) exit; block = ""; next }
+            { block = block $0 "\n" }
+            /^Unique ID:/ && $3 == u { hit = 1 }
+            END { if (hit) printf "%s", block }
+        ' "$_SNAPSHOT.raid"
+    fi
+}
+
+# disk_is_attached <disk or partition>: diskutil knows this node now.
+disk_is_attached() {
+    if _snapshot_has disks; then
+        awk -v n="$1" '$1 == "/dev/" n || $NF == n { hit = 1; exit } END { exit !hit }' \
+            "$_SNAPSHOT.disks"
+    else
+        diskutil info "/dev/$1" >/dev/null 2>&1
+    fi
+}
+
+# One line per whole disk, "disk8|<key>". The key is equal in two passes only
+# when the same disk stayed attached with the same partitions: the kernel
+# gives a disk and each partition a new registry id at every attach, never
+# reused within a boot, and the boot's own UUID leads the key. The partition
+# UUIDs cover a table edited in place, this script's version a changed way of
+# reading ids. ioreg opens no storagekitd session. No boot UUID: no keys.
+_media_keys() {
+    _boot=$(sysctl -n kern.bootsessionuuid 2>/dev/null)
+    [ -n "$_boot" ] || return 1
+    ioreg -r -c IOMedia -d 1 -l -w 0 2>/dev/null | awk -F'"' '
+        function flush() { if (bsd != "") print bsd, id, uuid; bsd = uuid = "" }
+        /^\+-o / {
+            flush()
+            id = match($0, /, id 0x[0-9a-f]+/) ? substr($0, RSTART + 5, RLENGTH - 5) : "?"
+        }
+        $2 == "BSD Name" { bsd = $4 }
+        $2 == "UUID"     { uuid = $4 }
+        END { flush() }
+    ' | sort -u | awk -v boot="$_boot/$SCRIPT_VERSION" '
+        { disk = $1; sub(/s[0-9].*/, "", disk); key[disk] = key[disk] " " $1 ":" $2 ":" $3 }
+        END { for (disk in key) print disk "|" boot key[disk] }
+    '
+}
+
+# ----------------------------------------------------------------------
 # RAID helpers
 # ----------------------------------------------------------------------
 
 # List all AppleRAID set UUIDs.
 raid_list_uuids() {
-    diskutil appleRAID list 2>/dev/null | awk '/^Unique ID:/ {print $3}'
+    appleraid_list | awk '/^Unique ID:/ {print $3}'
 }
 
 # Given a RAID set UUID, return its virtual device node (e.g. "disk4").
 raid_uuid_to_device() {
     uuid="$1"
-    diskutil appleRAID list 2>/dev/null | awk -F': +' -v u="$uuid" '
+    appleraid_list | awk -F': +' -v u="$uuid" '
         /^Unique ID:/   { cur = $2; sub(/ +$/, "", cur) }
         /^Device Node:/ { dev = $2; sub(/ +$/, "", dev); if (cur == u) { print dev; exit } }
     '
@@ -736,7 +829,7 @@ raid_uuid_to_device() {
 # Uses ': *' separator + trim to handle names with spaces.
 raid_name_to_uuid() {
     name="$1"
-    diskutil appleRAID list 2>/dev/null | awk -F': +' -v n="$name" '
+    appleraid_list | awk -F': +' -v n="$name" '
         /^Name:/       { cur = $2; sub(/ +$/, "", cur) }
         /^Unique ID:/  { uuid = $2; sub(/ +$/, "", uuid); if (cur == n) { print uuid; exit } }
     '
@@ -849,6 +942,7 @@ enforce_default_ar_for_uuid() {
     # state, log the reason and leave the current AR alone. The next
     # health pass will re-evaluate; once the rebuild finishes and all
     # members are Online, enforcement will then succeed normally.
+    # Asked live, not from the pass's snapshot: a rebuild may have begun since.
     if [ "$target" = "0" ]; then
         members_status=$(diskutil appleRAID list "$uuid" 2>/dev/null \
             | awk '/^[0-9-][[:space:]]+disk/ {
@@ -880,7 +974,7 @@ raid_device_to_uuid() {
     dev="$1"
     # Strip /dev/ if present.
     short="${dev#/dev/}"
-    diskutil appleRAID list 2>/dev/null | awk -F': +' -v d="$short" '
+    appleraid_list | awk -F': +' -v d="$short" '
         /^Unique ID:/   { uuid = $2; sub(/ +$/, "", uuid) }
         /^Device Node:/ { devn = $2; sub(/ +$/, "", devn); if (devn == d) { print uuid; exit } }
     '
@@ -915,7 +1009,7 @@ list_volumes_on_raid() {
 # Get status of a RAID set by UUID.
 raid_status() {
     uuid="$1"
-    diskutil appleRAID list 2>/dev/null | awk -F': +' -v u="$uuid" '
+    appleraid_list | awk -F': +' -v u="$uuid" '
         /^Unique ID:/ { cur = $2; sub(/ +$/, "", cur) }
         /^Status:/    { st  = $2; sub(/ +$/, "", st);  if (cur == u) { print st; exit } }
     '
@@ -1684,8 +1778,37 @@ baseline_write_sets() {
 # cache built once at startup amortizes the cost across baseline writes,
 # optset rendering, and presence checks. Callers prime the cache with
 # _diskid_cache_init early and clear it via trap.
+#
+# A health pass also keeps the ids for the next one, in _diskid_kept_file:
+# rows "<disk>|<its _media_keys key>|<tag>". A row counts only while the disk
+# has that very key, so a disk swapped under the same name is asked anew.
 # ----------------------------------------------------------------------
 _DISKID_CACHE_FILE=""
+
+_diskid_kept_file() { echo "${STATE_DIR}/attached-disk-ids"; }
+
+# _diskid_kept <disk> <key>: that disk's tags from the last pass, or nothing.
+# Only a file of this user's own is believed.
+_diskid_kept() {
+    [ -n "$2" ] && [ -O "$(_diskid_kept_file)" ] || return 0
+    awk -F'|' -v d="$1" -v k="$2" '$1 == d && $2 == k { print $3 }' "$(_diskid_kept_file)"
+}
+
+# _diskid_keepable <tags>: may the next pass reuse them? A read that failed
+# this once must not stick, so: a serial and a partition id were read, and
+# every tag the baseline records for this disk.
+_diskid_keepable() {
+    { printf '%s\n' "$1"; echo "--"; baseline_read_disks; } | awk '
+        !baseline && $0 == "--" { baseline = 1; next }
+        !baseline { have[$0] = 1; if (/^SN:/) sn = 1; if (/^(PART|MBRSIG):/) part = 1; next }
+        {
+            hit = lost = 0
+            for (i = 1; i <= NF; i++) if ($i in have) hit = 1; else lost = 1
+            if (hit && lost) bad = 1
+        }
+        END { exit !(sn && part && !bad) }
+    '
+}
 
 # Create an ephemeral scratch file: under STATE_DIR when writable (so
 # root/daemon runs keep scratch out of /tmp and crashed ticks are swept),
@@ -1743,9 +1866,18 @@ _diskid_cache_init() {
         return 1
     }
     list_all_physical_disks > "$_tmp_disks" 2>/dev/null
+    : > "$_tmp.keep"
     while IFS= read -r _d; do
         [ -n "$_d" ] || continue
-        _ids=$(_disk_all_baseline_ids_uncached "$_d" 2>/dev/null)
+        _key=""
+        if _snapshot_has media; then
+            _key=$(awk -F'|' -v d="$_d" '$1 == d { print $2; exit }' "$_SNAPSHOT.media")
+        fi
+        _ids=$(_diskid_kept "$_d" "$_key")
+        [ -n "$_ids" ] || _ids=$(_disk_all_baseline_ids_uncached "$_d" 2>/dev/null)
+        if [ -n "$_key" ] && _diskid_keepable "$_ids"; then
+            printf '%s\n' "$_ids" | sed "s,^,$_d|$_key|," >> "$_tmp.keep"
+        fi
         if [ -z "$_ids" ]; then
             printf '%s|__NONE__\n' "$_d" >> "$_tmp"
             continue
@@ -1756,6 +1888,13 @@ _diskid_cache_init() {
         done
     done < "$_tmp_disks"
     rm -f "$_tmp_disks"
+    # Written only when a disk came, went or changed, not every minute.
+    if _snapshot_has media && [ -w "${STATE_DIR:-}" ] \
+       && ! cmp -s "$_tmp.keep" "$(_diskid_kept_file)"; then
+        mv -f "$_tmp.keep" "$(_diskid_kept_file)" 2>/dev/null \
+            || log_warn "cannot write $(_diskid_kept_file) -- the next pass asks every disk again"
+    fi
+    rm -f "$_tmp.keep"
     mv "$_tmp" "$_DISKID_CACHE_FILE" || {
         rm -f "$_tmp"
         _diskid_cache_clear
@@ -1818,8 +1957,10 @@ _disk_all_baseline_ids_uncached() {
     [ -n "$bsd" ] || return 1
     _emitted=0
 
+    _dinfo=$(diskutil info "/dev/$bsd" 2>/dev/null)
+
     # 1. ATA/NVMe serial via disk_serial (smartctl + diskutil).
-    s=$(disk_serial "$bsd" 2>/dev/null)
+    s=$(disk_serial "$bsd" "$_dinfo" 2>/dev/null)
     if [ -n "$s" ]; then
         echo "SN:$s"
         _emitted=1
@@ -1834,14 +1975,14 @@ _disk_all_baseline_ids_uncached() {
     fi
 
     # 3. Partition-scheme-dependent on-disk identifier.
-    _scheme=$(diskutil info "/dev/$bsd" 2>/dev/null \
+    _scheme=$(printf '%s\n' "$_dinfo" \
         | awk -F': +' '/Content \(IOContent\):/ {print $2; exit}' \
         | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
     case "$_scheme" in
         GUID_partition_scheme)
             # GPT: take the first non-EFI, non-Apple_Boot data partition
             # and emit its partition entry GUID as PART:.
-            main_part=$(diskutil list "/dev/$bsd" 2>/dev/null | awk '
+            main_part=$(diskutil_list "$bsd" | awk '
                 NR > 2 && /^[[:space:]]+[0-9]+:/ {
                     ident = $NF
                     ptype = $2
@@ -2554,7 +2695,7 @@ Severity: $sev
 ${body:+
 $body
 }
-$(diskutil appleRAID list 2>/dev/null)
+$(appleraid_list)
 "
         state_put "$h" "$sev" "$now" "$now" "$now" "$summary"
     else
@@ -2596,7 +2737,7 @@ Severity: $sev
 ${body:+
 $body
 }
-$(diskutil appleRAID list 2>/dev/null)
+$(appleraid_list)
 "
             new_le="$now"
         fi
@@ -2671,8 +2812,7 @@ handle_resolved() {
                     fi
                     ;;
                 *)
-                    diskutil info "/dev/$sub" >/dev/null 2>&1 \
-                        || still_missing=1
+                    disk_is_attached "$sub" || still_missing=1
                     ;;
             esac
             ;;
@@ -2684,7 +2824,7 @@ handle_resolved() {
             sub=${summary#Required RAID set \'}
             sub=${sub%%\'*}
             if [ -n "$sub" ]; then
-                present=$(diskutil appleRAID list 2>/dev/null \
+                present=$(appleraid_list \
                     | awk -F': +' '/^Name:/ { n=$2; sub(/ +$/,"",n); print n }')
                 echo "$present" | grep -qxF "$sub" || still_missing=1
             fi
@@ -2817,6 +2957,15 @@ seen_has() {
 #     Created by the rebuild monitor (samples progress). Stale when
 #     <UUID> is no longer in `diskutil appleRAID list` (set destroyed).
 #
+#   attached-disk-ids
+#     Written by _diskid_cache_init: the attached disks' ids, for the next
+#     pass. Never stale: a row counts only for the very disk it was read from,
+#     and the file holds attached disks only.
+#
+#   .snapshot.XXXXXX[.disks|.raid|.media]
+#     What diskutil listed at the start of the pass (_snapshot_take). Cleared
+#     by _snapshot_clear (EXIT trap). Survivors are leftovers of killed runs.
+#
 #   seen.XXXXXX
 #     Created by seen_init via mktemp - the per-tick problem-hash
 #     tracker. Cleared by seen_cleanup (EXIT trap). Survivors are
@@ -2832,10 +2981,10 @@ _sweep_stale_state_health() {
 
     # 1. Build truth snapshots once.
     _valid_set_names=$( { baseline_read_sets 2>/dev/null
-                          diskutil appleRAID list 2>/dev/null \
+                          appleraid_list \
                             | awk -F': +' '/^Name:/ {n=$2; sub(/ +$/,"",n); if(n!="")print n}'
                         } | awk 'NF>0' | sort -u )
-    _valid_set_uuids=$(diskutil appleRAID list 2>/dev/null \
+    _valid_set_uuids=$(appleraid_list \
                          | awk -F': +' '/^Unique ID:/ {print $2}' | awk 'NF>0' | sort -u)
     # Disk IDs are one TAG per line (baseline_read_disks emits multi-tag
     # entries; flatten on whitespace so each tag is matchable on its own).
@@ -2857,12 +3006,13 @@ _sweep_stale_state_health() {
 
     # 2. Ephemeral per-tick scratch files not owned by the current tick.
     for _f in "$STATE_DIR"/seen.?????? "$STATE_DIR"/.diskid-cache.* "$STATE_DIR"/.health-runlog.* \
-              "$STATE_DIR"/.probe.* "$STATE_DIR"/.rawread.*; do
+              "$STATE_DIR"/.snapshot.* "$STATE_DIR"/.probe.* "$STATE_DIR"/.rawread.*; do
         [ -f "$_f" ] || continue
         case "$_f" in
             "${SEEN_HASHES_FILE:-/dev/null/never}"|\
             "${_DISKID_CACHE_FILE:-/dev/null/never}"|\
-            "${HEALTH_RUN_LOG:-/dev/null/never}") continue ;;
+            "${HEALTH_RUN_LOG:-/dev/null/never}"|\
+            "${_SNAPSHOT:-/dev/null/never}"*) continue ;;
         esac
         # A probe still hanging keeps its files while volume-probes holds it.
         awk -F'|' -v f="${_f%.rc}" '$4 == f { k = 1 } END { exit !k }' \
@@ -2900,7 +3050,7 @@ _sweep_stale_state_health() {
 
     # 5. seen-set-<name>: name must be a candidate (live but not yet
     #    baselined). Already-baselined or absent -> stale.
-    _live_set_names=$(diskutil appleRAID list 2>/dev/null \
+    _live_set_names=$(appleraid_list \
                         | awk -F': +' '/^Name:/ {n=$2; sub(/ +$/,"",n); if(n!="")print n}' \
                         | awk 'NF>0' | sort -u)
     for _f in "$STATE_DIR"/seen-set-*; do
@@ -2983,7 +3133,7 @@ _sweep_stale_state_health() {
 # immediately reclaims its override).
 _sweep_stale_ar_overrides() {
     [ -d "${STATE_DIR:-}" ] && [ -w "${STATE_DIR}" ] || return 0
-    _valid_uuids=$(diskutil appleRAID list 2>/dev/null \
+    _valid_uuids=$(appleraid_list \
                      | awk -F': +' '/^Unique ID:/ {print $2}' | awk 'NF>0' | sort -u)
     _swept=0
     for _f in "$STATE_DIR"/ar-override-*; do
@@ -3008,7 +3158,7 @@ check_raid_sets() {
     fi
 
     for u in $uuids; do
-        name=$(diskutil appleRAID list | awk -F': +' -v u="$u" '
+        name=$(appleraid_list | awk -F': +' -v u="$u" '
             /^Name:/      { cur = $2; sub(/ +$/, "", cur) }
             /^Unique ID:/ { uuid = $2; sub(/ +$/, "", uuid); if (uuid == u) { print cur; exit } }
         ')
@@ -3058,7 +3208,7 @@ check_raid_sets() {
         # We cover both: include $NF in the joined status, then strip
         # the trailing-digit run that's the size (whether spaced or
         # glued). That gives us the full "21% (Rebuilding)" string.
-        diskutil appleRAID list "$u" 2>/dev/null | awk '
+        appleraid_list "$u" | awk '
             /^[0-9-]+[ \t]+disk[0-9]+/ {
                 devnode = $2
                 status = ""
@@ -3168,7 +3318,7 @@ list_all_physical_disks() {
     # 'diskutil list' shows a header line per disk; we want ones marked
     # "(internal, physical)" or "(external, physical)" - NOT "virtual" or
     # "synthesized".
-    diskutil list 2>/dev/null \
+    diskutil_list \
         | awk -F'[ (]' '/^\/dev\/disk[0-9]+ \((internal|external), physical\):/ {
             # $1="/dev/diskN" -> strip /dev/
             sub(/^\/dev\//, "", $1)
@@ -3288,7 +3438,7 @@ optional_spec_to_bsd() {
             ;;
         *)
             _b=$(normalize_disk_id "$_s")
-            if [ -n "$_b" ] && diskutil info "/dev/$_b" >/dev/null 2>&1; then
+            if [ -n "$_b" ] && disk_is_attached "$_b"; then
                 echo "$_b"
             fi
             ;;
@@ -3437,7 +3587,7 @@ resolve_expected_disks() {
             uuids=$(resolve_monitored_sets)
             for u in $uuids; do
                 base="$base
-$(diskutil appleRAID list "$u" 2>/dev/null \
+$(appleraid_list "$u" \
                     | awk '/^[0-9]+[ \t]+disk/ {print $2}' \
                     | sed 's/s[0-9]*$//')"
             done
@@ -3488,7 +3638,7 @@ $(diskutil appleRAID list "$u" 2>/dev/null \
 resolve_monitored_disks() {
     resolve_expected_disks | while read -r d; do
         [ -n "$d" ] || continue
-        if diskutil info "/dev/$d" >/dev/null 2>&1; then
+        if disk_is_attached "$d"; then
             echo "$d"
         fi
     done
@@ -3532,7 +3682,7 @@ _describe_missing_entry() (
     # Membership: AppleRAID set (by bsd-hint match against live RAID list).
     _raid_member=""
     if [ -n "$_bsd_hint" ]; then
-        _raid_member=$(diskutil appleRAID list 2>/dev/null | awk -F': +' -v b="$_bsd_hint" '
+        _raid_member=$(appleraid_list | awk -F': +' -v b="$_bsd_hint" '
             /^Name:/ { setname = $2; sub(/ +$/, "", setname) }
             /^[ ]*[0-9]+[ \t]+disk[0-9]+/ {
                 nf = split($0, parts, /[ \t]+/)
@@ -3849,7 +3999,7 @@ check_disk_presence() {
                 fi
                 ;;
             *)
-                if diskutil info "/dev/$r" >/dev/null 2>&1; then
+                if disk_is_attached "$r"; then
                     log_debug "  /dev/$r: present (note: bare-node form is transient)"
                     grace_clear "disk" "$r"
                 else
@@ -3990,7 +4140,7 @@ check_set_presence() {
     log_debug "Set presence: $(echo "$required" | wc -l | tr -d ' ') required, grace=${grace}s, severity=$sev"
 
     # Build a list of currently-present set names for fast lookup.
-    present_names=$(diskutil appleRAID list 2>/dev/null | awk -F': +' '
+    present_names=$(appleraid_list | awk -F': +' '
         /^Name:/ { n=$2; sub(/ +$/,"",n); if (n!="") print n }
     ')
 
@@ -4033,7 +4183,7 @@ check_auto_baseline_sets() {
     # Current baseline for lookup.
     current=$(baseline_read_sets 2>/dev/null)
     # Present set names.
-    present=$(diskutil appleRAID list 2>/dev/null | awk -F': +' '
+    present=$(appleraid_list | awk -F': +' '
         /^Name:/ { n=$2; sub(/ +$/,"",n); if (n!="") print n }
     ')
     log_debug "Auto-baseline sets: present=$(echo "$present" | wc -l | tr -d ' '), baselined=$(echo "$current" | wc -l | tr -d ' '), grace=${grace}s"
@@ -4613,8 +4763,9 @@ cmd_health() {
     # Health iterates monitored disks, optsets, and presence checks -
     # all of which call disk_baseline_id / disk_for_baseline_id. Cache
     # once up front, clean up via _health_cleanup on normal return and traps.
-    _diskid_cache_init
     trap '_health_cleanup' EXIT INT TERM
+    _snapshot_take
+    _diskid_cache_init
 
     # Sweep stale state files left by prior cmd_health runs (items
     # removed from baseline, disks renumbered, sets destroyed, prior
@@ -4828,6 +4979,7 @@ cmd_health() {
 _health_cleanup() {
     seen_cleanup
     _diskid_cache_clear
+    _snapshot_clear
     [ -n "${HEALTH_RUN_LOG:-}" ] && rm -f "$HEALTH_RUN_LOG"
     HEALTH_RUN_LOG=""
 }
@@ -8682,10 +8834,14 @@ smart_cache_file() { echo "${STATE_DIR}/smart-dtype-cache"; }
 # We NEVER return a physical disk's Volume UUID - that's a filesystem
 # identifier, not a drive identifier, and would change if the volume
 # is reformatted.
+#
+# disk_serial <disk> [<its 'diskutil info' output>]: without the second,
+# diskutil is asked.
 disk_serial() {
     dev="/dev/${1#/dev/}"
 
-    info_out=$(diskutil info "$dev" 2>/dev/null) || return 0
+    info_out="${2:-}"
+    [ -n "$info_out" ] || info_out=$(diskutil info "$dev" 2>/dev/null) || return 0
 
     # --- Virtual / synthesized disks ---
     # These have no physical serial, but they DO have stable identifiers
@@ -8874,9 +9030,13 @@ If you know smartctl is broken for another reason, fix that first."
 
 # Stable short hash of a disk's serial number (first 16 chars of SHA1).
 # If we can't get the serial, return 'unknown' - still cacheable but
-# not drive-movement-stable.
+# not drive-movement-stable. A serial already in the id cache is not asked again.
 disk_serial_hash() {
-    serial=$(disk_serial "$1")
+    serial=""
+    if [ -n "${_DISKID_CACHE_FILE:-}" ] && [ -f "$_DISKID_CACHE_FILE" ]; then
+        serial=$(awk -F'|' -v d="$1" '$1 == d && sub(/^SN:/, "", $2) { print $2; exit }' "$_DISKID_CACHE_FILE")
+    fi
+    [ -n "$serial" ] || serial=$(disk_serial "$1")
     if [ -z "$serial" ]; then
         echo "unknown"
     else
@@ -10941,6 +11101,142 @@ t_diskid_cache_hygiene() {
     rm -f "$_T/hyg_state/.diskid-cache.live1" "$_T/hyg_state/.health-runlog.live1"
 }
 
+# The real case: ada, 2026-12-22 07:45:50. One pass on unchanged disks asked
+# diskutil some 52 times, every minute: 'list' 3x, 'info' 2-4x per disk, each
+# a new storagekitd session.
+# _tq_pass <mode>: one health pass over nine stubbed disks, three mirrors.
+# Leaves what it asked diskutil in $_T/dq_asked, sorted; returns its rc.
+_tq_pass() {
+    : > "$_T/dq_log"
+    # shellcheck disable=SC2329  # cmd_health calls the stubs
+    (
+        _tq_mode="$1"
+        TMPDIR="$_T/dq_tmp"; export TMPDIR
+        SITE_CONF="$_T/no-site.conf"
+        HOME="$_T/home"
+        MY_APPLERAID_CONFIG="$_T/dq.conf"
+        _tq_disks() {
+            for _q in 0 4 5 8 9 10 13 16 17; do
+                [ "$_tq_mode:$_q" = "unplug17:17" ] || echo "$_q"
+            done
+        }
+        # A part UUID and a serial per disk; the swapped disk8 has its own.
+        _tq_id() { if [ "$_tq_mode:$1" = "swap8:8" ]; then echo 88; else echo "$1"; fi; }
+        sysctl() { [ "$_tq_mode" = "noboot" ] || echo "B0070000-0000-0000-0000-000000000001"; }
+        ioreg() {
+            for _i in $(_tq_disks); do
+                printf '+-o Disk Media  <class IOMedia, id 0x1000%s, registered, matched, active, busy 0 (0 ms), retain 10>\n    {\n      "BSD Name" = "disk%s"\n    }\n' "$(_tq_id "$_i")" "$_i"
+                printf '+-o Data  <class IOMedia, id 0x2000%s, registered, matched, active, busy 0 (0 ms), retain 10>\n    {\n      "UUID" = "%08d-0000-0000-0000-000000000000"\n      "BSD Name" = "disk%ss2"\n    }\n' "$(_tq_id "$_i")" "$(_tq_id "$_i")" "$_i"
+            done
+        }
+        smartctl() {
+            case "$*" in *disk0*) return 1 ;; esac
+            _s=$(printf '%s\n' "$*" | sed 's,.*/dev/disk\([0-9]*\).*,\1,')
+            printf 'Serial Number:    SERIAL%s\n' "$(_tq_id "$_s")"
+            [ "$_tq_mode:$_s" = "nowwn9:9" ] \
+                || printf 'LU WWN Device Id: 5 000c50 0000000%02d\n' "$(_tq_id "$_s")"
+        }
+        diskutil() {
+            printf '%s\n' "$*" >> "$_T/dq_log"
+            case "$*" in
+                list|"list /dev/disk"*)
+                    for _l in $(_tq_disks); do
+                        [ "${2:-/dev/disk$_l}" = "/dev/disk$_l" ] || continue
+                        printf '/dev/disk%s (external, physical):\n' "$_l"
+                        printf '   #:                       TYPE NAME                    SIZE       IDENTIFIER\n'
+                        printf '   0:      GUID_partition_scheme                        *10.0 TB    disk%s\n' "$_l"
+                        printf '   1:                        EFI EFI                     209.7 MB   disk%ss1\n' "$_l"
+                        printf '   2:                 Apple_RAID                         10.0 TB    disk%ss2\n\n' "$_l"
+                    done ;;
+                "appleRAID list")
+                    echo "AppleRAID sets (3 found)"
+                    for _r in "1 8 9" "2 10 13" "3 16 17"; do
+                        _n="${_r%% *}"; _m="${_r#* }"
+                        _st=Online; [ "$_tq_mode:$_n" != "degraded1:1" ] || _st=Degraded
+                        printf '===============================================================================\n'
+                        printf 'Name:                 mirror_%s\nUnique ID:            %s0000000-0000-0000-0000-000000000000\nType:                 Mirror\nStatus:               %s\nSize:                 10.0 TB (10000382492672 Bytes)\nRebuild:              manual\nDevice Node:          disk2%s\n' "$_n" "$_n" "$_st" "$_n"
+                        printf '%s\n#  DevNode   UUID                                  Status     Size\n' "-------------------------------------------------------------------------------"
+                        printf '0  disk%ss2   A0000000-0000-0000-0000-000000000001  %s     10000382492672\n' "${_m% *}" "$(if [ "$_st" = Online ]; then echo Online; else echo Failed; fi)"
+                        printf '1  disk%ss2   A0000000-0000-0000-0000-000000000002  Online     10000382492672\n' "${_m#* }"
+                    done
+                    printf '===============================================================================\n' ;;
+                "info /dev/disk"*s2)
+                    _p="${2#/dev/disk}"
+                    printf '   Disk / Partition UUID:     %08d-0000-0000-0000-000000000000\n' "$(_tq_id "${_p%s2}")" ;;
+                "info /dev/disk"*)
+                    [ "$2:$_tq_mode" != "/dev/disk17:unplug17" ] || return 1
+                    printf '   Virtual:                   No\n   Content (IOContent):       GUID_partition_scheme\n   Disk Size:                 10.0 TB (10000831348736 Bytes)\n'
+                    [ "$2" != "/dev/disk0" ] || printf '   Media Serial Number:       SERIAL0\n' ;;
+                *) return 1 ;;
+            esac
+        }
+        cmd_health --dry-run > "$_T/dq_out" 2>&1
+    )
+    _tq_rc=$?
+    sort "$_T/dq_log" > "$_T/dq_asked"
+    return "$_tq_rc"
+}
+
+t_health_asks_diskutil_once() {
+    echo " >>> ada 2026-12-22: a pass on unchanged disks asked diskutil 52 times"
+    mkdir -p "$_T/dq_tmp" "$_T/dq_state"
+    _tq_kept="$_T/dq_state/attached-disk-ids"
+    printf '%s\n' "STATE_DIR=\"$_T/dq_state\"" "LOG_FILE=\"$_T/dq_state/log\"" \
+        'EMAIL_TO=""' 'ALARM_ENABLED=no' 'SMART_CHECK_ENABLED=yes' 'SMART_POLL_INTERVAL=86400' \
+        'SELFTEST_SHORT_SCHEDULE=never' 'SELFTEST_LONG_SCHEDULE=never' 'DEFAULT_AUTO_REBUILD=""' \
+        'MONITOR_SETS=all' 'MONITOR_DISKS=auto' 'REQUIRED_SETS=all' 'REQUIRED_DISKS=all' \
+        'ALERT_ON_MISSING_SET=yes' 'ALERT_ON_MISSING_DISK=yes' \
+        'MISSING_SET_GRACE_PERIOD=0' 'MISSING_DISK_GRACE_PERIOD=0' \
+        'DISK_ID_MATCH="ONE-OF(S,W),P"' 'PROBE_VOLUMES=""' > "$_T/dq.conf"
+    date +%s > "$_T/dq_state/last-smart"
+    printf 'appleRAID list\nlist\n' > "$_T/dq_two"
+    {
+        cat "$_T/dq_two"
+        for _t in 0 4 5 8 9 10 13 16 17; do printf 'info /dev/disk%s\ninfo /dev/disk%ss2\n' "$_t" "$_t"; done
+    } | sort > "$_T/dq_all"
+
+    _tq_pass normal                      # writes the baselines
+    rm -f "$_tq_kept"
+    _tq_pass normal
+    _t_check "nothing kept: each disk and its partition asked once, the lists once [$(wc -l < "$_T/dq_asked" | tr -d ' ')/20 calls]" \
+        cmp -s "$_T/dq_all" "$_T/dq_asked"
+    _tq_pass normal; _tq_rc=$?
+    _t_check "disks unchanged: the two lists, nothing else [$(tr '\n' ',' < "$_T/dq_asked")], no problem [rc $_tq_rc]" \
+        sh -c '[ "$1" -eq 0 ] && cmp -s "$2" "$3"' _ "$_tq_rc" "$_T/dq_two" "$_T/dq_asked"
+
+    _tq_pass swap8; _tq_rc=$?
+    { cat "$_T/dq_two"; printf 'info /dev/disk8\ninfo /dev/disk8s2\n'; } | sort > "$_T/dq_want"
+    _t_check "another disk under the name disk8: only disk8 is asked again [$(tr '\n' ',' < "$_T/dq_asked")]" \
+        cmp -s "$_T/dq_want" "$_T/dq_asked"
+    _t_check "  its grace timer (0s) starts in that pass" [ -f "$_T/dq_state/pending-disk-SN:SERIAL8" ]
+    _tq_pass swap8; _tq_rc=$?
+    _t_check "  and the next one reports the old disk8 missing [rc $_tq_rc]" \
+        sh -c '[ "$1" -eq 2 ] && grep -q "SN:SERIAL8 " "$2"' _ "$_tq_rc" "$_T/dq_out"
+
+    _tq_pass normal
+    _tq_pass unplug17
+    _t_check "disk17 unplugged: its grace timer (0s) starts in that pass" [ -f "$_T/dq_state/pending-disk-SN:SERIAL17" ]
+    _tq_pass unplug17; _tq_rc=$?
+    _t_check "  and the next one reports it missing [rc $_tq_rc]" \
+        sh -c '[ "$1" -eq 2 ] && grep -q "SN:SERIAL17" "$2"' _ "$_tq_rc" "$_T/dq_out"
+    _tq_pass normal
+    _tq_pass degraded1; _tq_rc=$?
+    _t_check "mirror_1 degraded: reported in that pass [rc $_tq_rc]" \
+        sh -c '[ "$1" -eq 2 ] && grep -qi "mirror_1.*degraded" "$2"' _ "$_tq_rc" "$_T/dq_out"
+
+    rm -f "$_tq_kept"
+    _tq_pass nowwn9
+    _tq_pass normal
+    { cat "$_T/dq_two"; printf 'info /dev/disk9\ninfo /dev/disk9s2\n'; } | sort > "$_T/dq_want"
+    _t_check "disk9's WWN unreadable once: disk9 is asked again, the others are not [$(tr '\n' ',' < "$_T/dq_asked")]" \
+        cmp -s "$_T/dq_want" "$_T/dq_asked"
+    _tq_pass noboot
+    _t_check "no boot UUID: every disk is asked [$(wc -l < "$_T/dq_asked" | tr -d ' ')/20 calls]" \
+        cmp -s "$_T/dq_all" "$_T/dq_asked"
+    _tq_left=$(find "$_T/dq_state" "$_T/dq_tmp" -name '*snapshot*' -o -name '*diskid-cache*' | wc -l | tr -d ' ')
+    _t_check "no scratch file left behind [$_tq_left]" [ "$_tq_left" -eq 0 ]
+}
+
 # The real case: ada, 2026-12-09 ~18:35-22:10, `ls` of /Volumes/2, backup,
 # mirror_1a, mirror_1b and stuff never returned (gtimeout 5: rc 124 each),
 # while diskutil answered and health saw nothing wrong.
@@ -11224,7 +11520,7 @@ STUB_EOF
                  t_daemon_needs_root t_err_calls_name_a_code t_problem_recorded_once t_missing_disk_keeps_the_baseline \
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
-                 t_optsets_prompt_tab t_diskid_cache_hygiene t_volume_wedge_caught_live \
+                 t_optsets_prompt_tab t_diskid_cache_hygiene t_health_asks_diskutil_once t_volume_wedge_caught_live \
                  t_selftest_started_once_per_window t_selftest_empty_schedule_is_never \
                  t_smartctl_probe_skips_a_disk_without_serial \
                  t_version_counts_from_the_release t_version_stamp_is_in_every_clone; do
