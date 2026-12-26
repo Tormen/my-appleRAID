@@ -3503,7 +3503,9 @@ resolve_monitored_disks() {
 # Used by check_disk_presence to enrich the missing-disk message; the
 # same body is also passed through handle_problem into the email body
 # and into the sidecar health.problems.txt file (consistency).
-_describe_missing_entry() {
+# The body is a subshell: its only result is the text, and a caller's
+# variable of the same name (_f, the file it is about to write) stays.
+_describe_missing_entry() (
     _entry="$1"
     _first="$2"
 
@@ -3610,7 +3612,7 @@ _describe_missing_entry() {
     printf '  my-appleRAID disks                  (live inventory + RAID role column)\n'
     printf '  my-appleRAID baseline --diff        (preview what would change)\n'
     printf '  my-appleRAID baseline --diff --raw  (unified diff of forensic snapshot)\n'
-}
+)
 
 # ----------------------------------------------------------------------
 # Sidecar problems file + status/disks banner.
@@ -10493,6 +10495,32 @@ t_problem_recorded_once() {
     done
 }
 
+# The digest of the open problems must land in its own file: written over
+# baseline-disks, each of its lines is a required disk to the next pass. Runs
+# in a subshell, so the test's state directory does not outlive it.
+_t_missing_disk_digest() {
+    STATE_DIR="$_T/digest-state"; DISK_ID_MATCH="ONE-OF(S,W),P"; OPTIONAL_DISK_SETS=""
+    mkdir -p "$STATE_DIR"
+    state_init
+    printf '%s\n' "SN:SERIAL8 WWN:50000008 PART:00000008  # disk8 10.0 TB Example Disk" \
+        "SN:SERIAL9 WWN:50000009 PART:00000009  # disk9 10.0 TB Example Disk" > "$STATE_DIR/baseline-disks"
+    cp "$STATE_DIR/baseline-disks" "$_T/digest-baseline"
+    state_put 0008 crit 2026-01-01T00:00:00 - - \
+        "Expected disk with id 'SN:SERIAL8 WWN:50000008 PART:00000008' is NOT attached"
+    # shellcheck disable=SC2329  # _describe_missing_entry calls it
+    diskutil() { return 1; }
+    _write_health_problems_file
+}
+
+t_missing_disk_keeps_the_baseline() {
+    echo " >>> a missing disk's problem digest leaves baseline-disks as it was"
+    ( _t_missing_disk_digest ) > /dev/null 2>&1
+    _t_check "baseline-disks is unchanged" cmp -s "$_T/digest-baseline" "$_T/digest-state/baseline-disks"
+    _t_check "health.problems.txt names the disk and where it was" \
+        sh -c 'grep -q "^## \[crit\] Expected disk with id .SN:SERIAL8 " "$1" && grep -q "^Baselined as: */dev/disk8, 10.0 TB, Example Disk" "$1"' \
+        _ "$_T/digest-state/health.problems.txt"
+}
+
 # _ts_in <site file> <command...>: run a command against that site file, with
 # no env config and the sandbox HOME. Always called in a command
 # substitution, so nothing it sets outlives the check.
@@ -11193,7 +11221,7 @@ STUB_EOF
     # Every test, in order; a FILTER runs those whose name holds it.
     _rt_ran=0
     for _rt_t in t_test_mail t_install_daemon_program t_daemon_status_judges_last_pass t_health_cpu_budget t_install_daemon_comment \
-                 t_daemon_needs_root t_err_calls_name_a_code t_problem_recorded_once \
+                 t_daemon_needs_root t_err_calls_name_a_code t_problem_recorded_once t_missing_disk_keeps_the_baseline \
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
                  t_optsets_prompt_tab t_diskid_cache_hygiene t_volume_wedge_caught_live \
