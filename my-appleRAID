@@ -7287,7 +7287,7 @@ cmd_install_daemon() {
 
     # Render the desired plist into a tmpfile so we can compare it with
     # whatever is already on disk and only show the user what changed.
-    new_tmp=$(mktemp -t my-appleRAID-plist-new.XXXXXX) \
+    new_tmp=$(mktemp "${TMPDIR:-/tmp}/my-appleRAID.plist-new.XXXXXX") \
         || die "mktemp failed for new plist"
     trap 'rm -f "$new_tmp"' EXIT INT TERM
     cat > "$new_tmp" <<EOF
@@ -15083,7 +15083,7 @@ install_zsh_completions() {
     _comp_dir="$HOME/.zsh/completions"
     _comp_file="$_comp_dir/_my-appleRAID"
 
-    _tmp=$(mktemp 2>/dev/null) || return 0
+    _tmp=$(mktemp "${TMPDIR:-/tmp}/my-appleRAID.zsh-completion.XXXXXX" 2>/dev/null) || return 0
     cat >"$_tmp" <<'COMPLETION_EOF'
 #compdef my-appleRAID
 
@@ -15253,7 +15253,7 @@ COMPLETION_EOF
     # compinit (run by oh-my-zsh) picks up the new path. Otherwise
     # append fpath + compinit at the end.
     if grep -q 'oh-my-zsh\.sh' "$_zshrc" 2>/dev/null; then
-        _tmp_rc=$(mktemp 2>/dev/null) || return 0
+        _tmp_rc=$(mktemp "${TMPDIR:-/tmp}/my-appleRAID.zshrc.XXXXXX" 2>/dev/null) || return 0
         awk -v cdir="$_comp_dir" '
             !inserted && /oh-my-zsh\.sh/ {
                 print "# my-appleRAID zsh completions"
