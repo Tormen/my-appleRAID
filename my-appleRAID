@@ -1697,6 +1697,12 @@ baseline_read_disks() {
     ' "$f"
 }
 
+# Every tag of the disk baseline, one per line: a disk is baselined when its
+# own id is one of them, whichever place it has in its line.
+baseline_read_disk_tags() {
+    baseline_read_disks | tr -s '[:space:]' '\n' | awk 'NF>0' | sort -u
+}
+
 # True if the baseline file appears to be in a pre-tagged format
 # (legacy disk-node names like "disk2", or any line whose first token
 # is not one of the supported tag types). Used to nudge the user to
@@ -2989,10 +2995,7 @@ _sweep_stale_state_health() {
                         } | awk 'NF>0' | sort -u )
     _valid_set_uuids=$(appleraid_list \
                          | awk -F': +' '/^Unique ID:/ {print $2}' | awk 'NF>0' | sort -u)
-    # Disk IDs are one TAG per line (baseline_read_disks emits multi-tag
-    # entries; flatten on whitespace so each tag is matchable on its own).
-    _valid_disk_tags=$(baseline_read_disks 2>/dev/null \
-                         | tr ' ' '\n' | awk 'NF>0' | sort -u)
+    _valid_disk_tags=$(baseline_read_disk_tags 2>/dev/null)
     _valid_disks_bsd=$(list_all_physical_disks 2>/dev/null | awk 'NF>0' | sort -u)
 
     # Items currently attached with at least one readable identifier -
@@ -4231,8 +4234,8 @@ check_auto_baseline_disks() {
     fi
 
     grace="${AUTO_BASELINE_GRACE_PERIOD:-86400}"
-    current=$(baseline_read_disks 2>/dev/null)
-    log_debug "Auto-baseline disks: baselined=$(echo "$current" | wc -l | tr -d ' '), grace=${grace}s"
+    current=$(baseline_read_disk_tags 2>/dev/null)
+    log_debug "Auto-baseline disks: baselined=$(baseline_read_disks 2>/dev/null | wc -l | tr -d ' '), grace=${grace}s"
 
     # Compare by tagged baseline id, not by /dev/diskN node, so a disk
     # whose number changed (replug, hub swap) does not get spuriously
@@ -11246,6 +11249,40 @@ t_health_asks_diskutil_once() {
     _t_check "no scratch file left behind [$_tq_left]" [ "$_tq_left" -eq 0 ]
 }
 
+# The real case: ada, 2026-12-27 07:21. Each pass wrote a seen-disk file for
+# each of the 7 baselined disks, which the next pass's sweep removed again.
+t_health_baselined_disk_is_not_new() {
+    echo " >>> ada 2026-12-27: a pass took every baselined disk for a new one"
+    mkdir -p "$_T/dq_tmp" "$_T/dq_state"
+    printf '%s\n' "STATE_DIR=\"$_T/dq_state\"" "LOG_FILE=\"$_T/dq_state/log\"" 'LOG_LEVEL=debug' \
+        'EMAIL_TO=""' 'ALARM_ENABLED=no' 'SMART_CHECK_ENABLED=no' 'DEFAULT_AUTO_REBUILD=""' \
+        'SELFTEST_SHORT_SCHEDULE=never' 'SELFTEST_LONG_SCHEDULE=never' \
+        'MONITOR_SETS=all' 'MONITOR_DISKS=auto' 'REQUIRED_SETS=all' 'REQUIRED_DISKS=all' \
+        'ALERT_ON_MISSING_SET=yes' 'ALERT_ON_MISSING_DISK=yes' 'MISSING_DISK_GRACE_PERIOD=86400' \
+        'AUTO_BASELINE_FOR_DISKS_ON_HEALTH=yes' 'AUTO_BASELINE_GRACE_PERIOD=86400' \
+        'DISK_ID_MATCH="ONE-OF(S,W),P"' 'PROBE_VOLUMES=""' > "$_T/dq.conf"
+    _tb_seen() { find "$_T/dq_state" -name 'seen-disk-*' | sed 's,.*/seen-disk-,,' | sort | paste -s -d ' ' -; }
+    _tb_said() { grep -c "/dev/disk[0-9]* (.*): $1" "$_T/dq_state/log"; }
+
+    _tq_pass swap8                       # writes the baseline, disk8 being SN:SERIAL88
+    # shellcheck disable=SC2016  # awk's own $1..$3
+    _t_check "the baseline's lines hold several tags [$(grep '# disk9 ' "$_T/dq_state/baseline-disks")]" \
+        awk '/# disk9 / && $1 == "SN:SERIAL9" && $2 ~ /^WWN:/ && $3 ~ /^PART:/ { ok = 1 } END { exit !ok }' "$_T/dq_state/baseline-disks"
+    : > "$_T/dq_state/log"
+    _tq_pass swap8
+    _t_check "9 baselined disks attached: no seen-disk file [$(_tb_seen)]" [ -z "$(_tb_seen)" ]
+    _t_check "  each is logged as already in baseline [$(_tb_said "already in baseline")/9], none as new [$(_tb_said new)]" \
+        [ "$(_tb_said "already in baseline"):$(_tb_said new)" = "9:0" ]
+
+    # SN:SERIAL8 is the beginning of the baselined SN:SERIAL88, and another disk
+    : > "$_T/dq_state/log"
+    _tq_pass normal
+    _t_check "another disk under the name disk8: the one seen-disk file [$(_tb_seen)]" \
+        [ "$(_tb_seen)" = "SN:SERIAL8" ]
+    _t_check "  it alone is logged as new [$(_tb_said new)], the others as already in baseline [$(_tb_said "already in baseline")/8]" \
+        [ "$(_tb_said "already in baseline"):$(_tb_said new)" = "8:1" ]
+}
+
 # The real case: ada, 2026-12-09 ~18:35-22:10, `ls` of /Volumes/2, backup,
 # mirror_1a, mirror_1b and stuff never returned (gtimeout 5: rc 124 each),
 # while diskutil answered and health saw nothing wrong.
@@ -11591,7 +11628,8 @@ _run_list() {
                  t_daemon_needs_root t_problem_recorded_once t_missing_disk_keeps_the_baseline \
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
-                 t_optsets_prompt_tab t_diskid_cache_hygiene t_health_asks_diskutil_once t_volume_wedge_caught_live \
+                 t_optsets_prompt_tab t_diskid_cache_hygiene t_health_asks_diskutil_once \
+                 t_health_baselined_disk_is_not_new t_volume_wedge_caught_live \
                  t_selftest_started_once_per_window t_selftest_empty_schedule_is_never \
                  t_smartctl_probe_skips_a_disk_without_serial \
                  t_version_counts_from_the_release t_version_stamp_is_in_every_clone \
