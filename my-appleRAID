@@ -268,8 +268,11 @@ die() {
 #   041   site file: cannot tell whether it is there (a link to nothing,
 #         a folder on the way it cannot search)
 #   042   health: --cpu-budget with --disk (it goes with the monitoring pass)
+#   043   --run-tests: more than one filter, or --titles without a readable file
+#   044   --run-tests: no test's name holds the filter
+#   045   --run-tests: mktemp for the run's folder failed
 #
-# _ERR_HIGHEST=042
+# _ERR_HIGHEST=045
 # ----------------------------------------------------------------------
 err() {
     _ec_code="$1"
@@ -10237,9 +10240,10 @@ show_subcmd_help() {
                 print
                 next
             }
-            # New topic header (2-space indent + alpha, NOT continuation
-            # which uses 28+ spaces) ends the block we are capturing.
-            if (capture && line ~ /^  [a-zA-Z]/ && line !~ /^   / ) {
+            # New topic header (2-space indent + a name or a --flag, NOT
+            # continuation, which uses 28+ spaces) ends the block we are
+            # capturing.
+            if (capture && line ~ /^  [a-zA-Z-]/) {
                 exit
             }
             # Top-level section header (no leading space, capital letter)
@@ -10317,13 +10321,14 @@ script_version_string() {
 }
 
 # ----------------------------------------------------------------------
-# 'run-tests' - self-tests for the parts of the CLI that can run without
-# real disks. Each test runs this script as a child process in a sandbox:
+# --run-tests: self-tests for the parts of the CLI that can run without
+# real disks, TAP out. Each test has a sandbox of its own ($_T) and runs
+# this script there as a child process, or its functions in a subshell:
 # a temporary HOME (the zsh-completion installer writes there), its own
 # config via $MY_APPLERAID_CONFIG, STATE_DIR / LOG_FILE under the sandbox,
 # the alarm off, and EMAIL_SENDER pointing at a STUB that records what it
 # was given - no real mail is ever sent.
-# Exit 0 when every test passes, 1 otherwise.
+# Exit 0 when every test passes, 1 when one does not.
 # ----------------------------------------------------------------------
 _T_PASS=0
 _T_FAIL=0
@@ -10858,6 +10863,7 @@ import fcntl
 import os
 import pty
 import select
+import signal
 import sys
 import termios
 import time
@@ -10876,6 +10882,9 @@ def spawn_prompt(candidates, script_tail=None):
             os.dup2(slave, fd)
         if slave > 2:
             os.close(slave)
+        # --run-tests runs its tests in background blocks, where a shell ignores
+        # Ctrl-C and no trap brings it back; a terminal's program starts with it
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
         body = (
             'trap \'_optsets_keys_raw off; exit 130\' INT TERM; '
             '. "$1"; shift; '
@@ -11493,13 +11502,112 @@ t_version_stamp_is_in_every_clone() {
         _t_grep "v8.5 ($_crel: the v8.5 release commit, build " "$_T/v.out"
 }
 
-cmd_run_tests() {
-    _T_SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")
-    [ -x "$_T_SELF" ] || die "run-tests: cannot locate self at $_T_SELF"
-    _T=$(mktemp -d "${TMPDIR:-/tmp}/my-appleRAID-tests.XXXXXX") \
-        || die "run-tests: mktemp -d failed"
-    trap 'rm -rf "$_T"' EXIT INT TERM HUP
-    mkdir -p "$_T/home" "$_T/state" || die "run-tests: sandbox setup failed in $_T"
+# --run-tests is the house form my-rollout and its commit gate call: named in
+# --help, TAP out, --list and --titles, red as soon as one test is. The verb
+# 'run-tests', in no --help, had every release promoted untested (v8.9:
+# "no tests -- its --help names no --run-tests"). Each run below runs one
+# cheap test, t_default_sender_is_sendmail, or a copy of it made to fail.
+# shellcheck disable=SC2016  # the sh -c scripts expand $1.. in the child, by design
+t_run_tests_house_form() {
+    echo " >>> --run-tests [<filter>]: the form my-rollout runs"
+    _trt_one=t_default_sender_is_sendmail
+    _t_run "" --help
+    _t_check "--help names --run-tests [rc $_t_rc]" \
+        sh -c '[ "$1" -eq 0 ] && grep -q -- "--run-tests" "$2"' _ "$_t_rc" "$_T/out"
+    _t_run "" --run-tests --help
+    _t_check "--run-tests --help prints its section, runs nothing [rc $_t_rc]" \
+        sh -c '[ "$1" -eq 0 ] && grep -q -- "--titles" "$2" && ! grep -qE "^1\.\.|This message|Diagnose the daemon" "$2"' _ "$_t_rc" "$_T/out"
+    _t_run "" daemon-status --help
+    _t_check "daemon-status --help ends before the entry of --run-tests" \
+        sh -c 'grep -q "Diagnose the daemon" "$1" && ! grep -q -- "--run-tests" "$1"' _ "$_T/out"
+    _t_check "the zsh completion offers --run-tests, no verb" \
+        sh -c 'grep -q -- "--run-tests\[" "$1" && ! grep -q "[^-]run-tests" "$1"' _ "$_T/home/.zsh/completions/_my-appleRAID"
+
+    _t_run "" --run-tests default_sender
+    _t_check "a filter runs the test whose name holds it: plan, ok, counts [rc $_t_rc]" \
+        sh -c '[ "$1" -eq 0 ] && [ "$(sed -n 1p "$2")" = 1..1 ] && grep -q "^ok 1 - $3\$" "$2" && [ "$(tail -n 1 "$2")" = " >>> self-test: 1 passed, 0 failed" ]' \
+        _ "$_t_rc" "$_T/out" "$_trt_one"
+    _t_run "" --run-tests no-such-test
+    _t_check "a filter no test holds: ERROR 044 [rc $_t_rc]" \
+        sh -c '[ "$1" -eq 2 ] && grep -q "ERROR 044" "$2"' _ "$_t_rc" "$_T/err"
+    _t_run "" --run-tests one two
+    _t_check "two filters: ERROR 043, nothing runs [rc $_t_rc]" \
+        sh -c '[ "$1" -eq 2 ] && grep -q "ERROR 043" "$2" && [ ! -s "$3" ]' _ "$_t_rc" "$_T/err" "$_T/out"
+    _t_run "" run-tests default_sender
+    _t_check "the verb run-tests is no command [rc $_t_rc]" \
+        sh -c '[ "$1" -ne 0 ] && grep -q "Unknown command: run-tests" "$2"' _ "$_t_rc" "$_T/err"
+
+    _t_run "" --run-tests --list
+    _run_list > "$_T/list"
+    _t_check "--list prints the run list, runs nothing [rc $_t_rc]" cmp -s "$_T/list" "$_T/out"
+
+    printf '%s\n' "$_trt_one" > "$_T/titles"
+    _t_run "" --run-tests --titles "$_T/titles"
+    _t_check "--titles runs the titles its file lists [rc $_t_rc]" \
+        sh -c '[ "$1" -eq 0 ] && [ "$(grep -c "^ok " "$2")" -eq 1 ] && grep -q "^ok 1 - $3\$" "$2"' _ "$_t_rc" "$_T/out" "$_trt_one"
+    # default_sender is a filter that would match; as a title it names nothing
+    printf '%s\ndefault_sender\n' "$_trt_one" > "$_T/titles"
+    _t_run "" --run-tests --titles "$_T/titles"
+    _t_check "...a title no test has is named and fails the run [rc $_t_rc]" \
+        sh -c '[ "$1" -eq 1 ] && grep -q "^ok 1 - " "$2" && grep -q "^ >>> --titles: .*'"'default_sender'"'" "$2"' _ "$_t_rc" "$_T/out"
+    : > "$_T/titles"
+    _t_run "" --run-tests --titles "$_T/titles"
+    _t_check "...an empty file runs none, not all [rc $_t_rc]" \
+        sh -c '[ "$1" -eq 0 ] && [ "$(sed -n 1p "$2")" = 1..0 ] && ! grep -qE "^(not )?ok " "$2"' _ "$_t_rc" "$_T/out"
+    _t_run "" --run-tests --titles "$_T/no-such-file"
+    _t_check "...a file that is not there: ERROR 043 [rc $_t_rc]" \
+        sh -c '[ "$1" -eq 2 ] && grep -q "ERROR 043" "$2"' _ "$_t_rc" "$_T/err"
+
+    # A test that fails, ends early with rc 0, checks nothing or is not there.
+    for _trt_how in '    _t_fail "made red"' '    _t_ok "one"; exit 0' '    return 0' 'gone'; do
+        awk -v t="$_trt_one" -v how="$_trt_how" '
+            $0 == t "() {" { if (how == "gone") { print "t_renamed() {"; next } print; print how; next }
+            { print }' "$_T_SELF" > "$_T/red"
+        chmod 755 "$_T/red"
+        env HOME="$_T/home" "$_T/red" --run-tests default_sender > "$_T/out" 2>&1; _t_rc=$?
+        _t_check "a test made '$(printf '%s' "$_trt_how" | sed 's/^ *//')' is not ok, rc 1 [rc $_t_rc]" \
+            sh -c '[ "$1" -eq 1 ] && grep -q "^not ok 1 - $3\$" "$2" && [ "$(tail -n 1 "$2")" = " >>> self-test: 0 passed, 1 failed" ]' \
+            _ "$_t_rc" "$_T/out" "$_trt_one"
+    done
+}
+
+# A test nobody listed never runs, and says so nowhere.
+t_every_test_is_listed_once() {
+    echo " >>> the run list and the t_ functions of this file"
+    sed -n 's/^\(t_[a-z0-9_]*\)() {.*/\1/p' "$_T_SELF" | sort > "$_T/defined"
+    _run_list | cut -f 2 | sort > "$_T/listed"
+    diff "$_T/defined" "$_T/listed" > "$_T/unlisted"
+    _t_check "every test is defined once and listed once [$(wc -l < "$_T/defined" | tr -d ' ') defined, $(wc -l < "$_T/listed" | tr -d ' ') listed]" \
+        [ ! -s "$_T/unlisted" ]
+    sed -n 's/^</        not listed: /p; s/^>/        not defined: /p' "$_T/unlisted"
+}
+
+# The run list, "<title> TAB <its function>" per test, in the order they are
+# numbered: the one place that says which tests there are. A title starting
+# "the suite:" is a test that only reads this file: my-rollout's commit gate
+# runs it with every change.
+_run_list() {
+    for _rl_t in t_test_mail t_install_daemon_program t_daemon_status_judges_last_pass t_health_cpu_budget t_install_daemon_comment \
+                 t_daemon_needs_root t_problem_recorded_once t_missing_disk_keeps_the_baseline \
+                 t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
+                 t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
+                 t_optsets_prompt_tab t_diskid_cache_hygiene t_health_asks_diskutil_once t_volume_wedge_caught_live \
+                 t_selftest_started_once_per_window t_selftest_empty_schedule_is_never \
+                 t_smartctl_probe_skips_a_disk_without_serial \
+                 t_version_counts_from_the_release t_version_stamp_is_in_every_clone \
+                 t_run_tests_house_form; do
+        printf '%s\t%s\n' "$_rl_t" "$_rl_t"
+    done
+    printf '%s\t%s\n' \
+        "the suite: every err call names a code" t_err_calls_name_a_code \
+        "the suite: every t_ test defined once and listed once" t_every_test_is_listed_once
+}
+
+# _run_one_test <function> <its sandbox>: rc 0 only when the function came to
+# its end with at least one check and none failed.
+_run_one_test() {
+    _T=$2; _T_PASS=0; _T_FAIL=0
+    mkdir -p "$_T/home" "$_T/state" || return 1
     # The stub sender: records argv and the message; STUB_RC (set in the
     # sourced config, so the test's config exports it) fails on demand.
     cat > "$_T/stub-sender" <<STUB_EOF
@@ -11512,24 +11620,89 @@ if [ "\${STUB_RC:-0}" != "0" ]; then
 fi
 exit 0
 STUB_EOF
-    chmod 755 "$_T/stub-sender" || die "run-tests: chmod of stub failed"
+    chmod 755 "$_T/stub-sender" || return 1
+    command -v "$1" > /dev/null || { _t_fail "no function $1"; return 1; }
+    "$1"
+    [ "$_T_FAIL" -eq 0 ] && [ "$_T_PASS" -gt 0 ]
+}
 
-    # Every test, in order; a FILTER runs those whose name holds it.
-    _rt_ran=0
-    for _rt_t in t_test_mail t_install_daemon_program t_daemon_status_judges_last_pass t_health_cpu_budget t_install_daemon_comment \
-                 t_daemon_needs_root t_err_calls_name_a_code t_problem_recorded_once t_missing_disk_keeps_the_baseline \
-                 t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
-                 t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
-                 t_optsets_prompt_tab t_diskid_cache_hygiene t_health_asks_diskutil_once t_volume_wedge_caught_live \
-                 t_selftest_started_once_per_window t_selftest_empty_schedule_is_never \
-                 t_smartctl_probe_skips_a_disk_without_serial \
-                 t_version_counts_from_the_release t_version_stamp_is_in_every_clone; do
-        case "$_rt_t" in *"${1:-}"*) "$_rt_t"; _rt_ran=$((_rt_ran + 1)) ;; esac
+# --run-tests [<FILTER>] | --list | --titles <FILE>: the tests whose title or
+# function holds FILTER (all without one), or exactly those FILE lists, one
+# title per line -- a title no test has fails the run, so a gate never passes
+# on a test it did not run. They are dealt into blocks run in parallel, one
+# per core or $TESTS_JOBS; each block's checks print in one piece at the end.
+cmd_run_tests() {
+    case "$#:${1:-}" in
+        1:--list)      _run_list; return 0 ;;
+        1:--titles)    err 043 "--run-tests --titles needs a <FILE> of test titles" 2 ;;
+        2:--titles)    [ -r "$2" ] || err 043 "--run-tests --titles: cannot read '$2'" 2 ;;
+        0:*|1:*)       ;;
+        *)             err 043 "--run-tests takes one <FILTER>, --list or --titles <FILE>, not '$*'" 2 ;;
+    esac
+    _T_SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")
+    _rt_dir=$(mktemp -d "${TMPDIR:-/tmp}/my-appleRAID-tests.XXXXXX") \
+        || err 045 "--run-tests: no temporary folder under ${TMPDIR:-/tmp}"
+    _rt_pids=""
+    trap 'rm -rf "$_rt_dir"' EXIT
+    # shellcheck disable=SC2086  # $_rt_pids is a list of numbers
+    trap 'kill $_rt_pids 2>/dev/null; exit 130' INT TERM HUP
+    _run_list > "$_rt_dir/list"
+    : > "$_rt_dir/unknown"
+    if [ "${1:-}" = "--titles" ]; then
+        awk -F '\t' 'FILENAME == ARGV[1] { want[$0] = 1; next } ($1 in want) { print ++k "\t" $2 "\t" $1 }' \
+            "$2" "$_rt_dir/list" > "$_rt_dir/selected"
+        awk -F '\t' 'FILENAME == ARGV[1] { have[$1] = 1; next } $0 != "" && !($0 in have)' \
+            "$_rt_dir/list" "$2" > "$_rt_dir/unknown"
+    else
+        # through the environment: awk -v would read the filter's backslashes
+        _RT_FILTER="${1:-}" awk -F '\t' \
+            'ENVIRON["_RT_FILTER"] == "" || index($0, ENVIRON["_RT_FILTER"]) { print ++k "\t" $2 "\t" $1 }' \
+            "$_rt_dir/list" > "$_rt_dir/selected"
+        [ -s "$_rt_dir/selected" ] || err 044 "--run-tests: no test's name holds '$1' (--run-tests --list names them)" 2
+    fi
+    _rt_n=$(awk 'END { print NR }' "$_rt_dir/selected")
+    echo "1..$_rt_n"
+
+    _rt_blocks=${TESTS_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null)}
+    case "$_rt_blocks" in ''|0|*[!0-9]*) _rt_blocks=1 ;; esac
+    [ "$_rt_blocks" -le "$_rt_n" ] || _rt_blocks=$_rt_n
+    _rt_tab=$(printf '\t')
+    _rt_i=0
+    while [ "$_rt_i" -lt "$_rt_blocks" ]; do
+        (
+            TESTS_JOBS=1; export TESTS_JOBS   # a suite a test starts runs one block
+            while IFS="$_rt_tab" read -r _rt_k _rt_fn _rt_title; do
+                [ $(( (_rt_k - 1) % _rt_blocks )) -eq "$_rt_i" ] || continue
+                # the verdict is a file only the test's own end writes: a
+                # test that exits before it, rc 0 or not, has not passed
+                (
+                    _run_one_test "$_rt_fn" "$_rt_dir/test.$_rt_k" && : > "$_rt_dir/passed.$_rt_k"
+                ) >> "$_rt_dir/checks.$_rt_i" 2>&1 < /dev/null
+                rm -rf "$_rt_dir/test.$_rt_k"
+                if [ -e "$_rt_dir/passed.$_rt_k" ]; then echo "ok $_rt_k - $_rt_title"
+                else echo "not ok $_rt_k - $_rt_title"; fi
+                : > "$_rt_dir/ended.$_rt_k"
+            done < "$_rt_dir/selected"
+        ) &
+        _rt_pids="$_rt_pids $!"
+        _rt_i=$((_rt_i + 1))
     done
-    [ "$_rt_ran" -gt 0 ] || _t_fail "no test name holds '${1:-}'"
+    wait
 
-    printf '\n%s: %d passed, %d failed [%d test(s)]\n' "$SCRIPT_NAME run-tests" "$_T_PASS" "$_T_FAIL" "$_rt_ran"
-    [ "$_T_FAIL" -eq 0 ]
+    _rt_i=0
+    while [ "$_rt_i" -lt "$_rt_blocks" ]; do
+        [ ! -e "$_rt_dir/checks.$_rt_i" ] || cat "$_rt_dir/checks.$_rt_i"
+        _rt_i=$((_rt_i + 1))
+    done
+    _rt_passed=0
+    while IFS="$_rt_tab" read -r _rt_k _rt_fn _rt_title; do
+        [ -e "$_rt_dir/ended.$_rt_k" ] || echo "not ok $_rt_k - $_rt_title (its block ended before it)"
+        [ ! -e "$_rt_dir/passed.$_rt_k" ] || _rt_passed=$((_rt_passed + 1))
+    done < "$_rt_dir/selected"
+    [ ! -s "$_rt_dir/unknown" ] \
+        || echo " >>> --titles: no test has the title $(sed "s/.*/'&'/" "$_rt_dir/unknown" | paste -s -d ' ' -)"
+    echo " >>> self-test: $_rt_passed passed, $((_rt_n - _rt_passed)) failed"
+    [ "$_rt_passed" -eq "$_rt_n" ] && [ ! -s "$_rt_dir/unknown" ]
 }
 
 cmd_version() {
@@ -11757,6 +11930,14 @@ ${C_BOLD}COMMANDS${C_RESET}
                               writable paths. Read-only. As a user the
                               launchd checks cannot see the job; run
                               it as root for those.
+  ${C_CYAN}--run-tests${C_RESET} [<filter>]      Run the self-tests, or those whose name
+                              holds <filter>: TAP output, exit 0 only when
+                              every one passes. Each runs in a throw-away
+                              folder: no disk is changed, no mail sent.
+                                --list           print the tests' titles,
+                                                 run none
+                                --titles <file>  run exactly the titles
+                                                 <file> lists, one per line
 
   ${C_CYAN}help${C_RESET}, --help, -h            This message.
 
@@ -15125,7 +15306,6 @@ _my-appleRAID() {
         'uninstall-softraid:Pre/post-flight verification for SoftRAID removal'
         'help:Show help (use help <command> for details)'
         'version:Print version, copyright, and license info'
-        'run-tests:Run the self-tests (sandboxed, stub mail sender)'
     )
 
     local -a global_opts
@@ -15135,6 +15315,7 @@ _my-appleRAID() {
         '(-h --help)'{-h,--help}'[Show help]'
         '--version[Print version + copyright + license]'
         '--test-mail[Send ONE test mail through the alert mail path]'
+        '--run-tests[Run the self-tests, or those whose name holds the filter]::filter: '
     )
 
     _arguments -s : \
@@ -15286,10 +15467,11 @@ main() {
             cmd_version
             exit 0
             ;;
-        run-tests)
-            shift
-            cmd_run_tests "$@"
-            exit $?
+        --run-tests)
+            case "${2:-}" in
+                -h|--help) ;;   # its section of the help, as for any command below
+                *) shift; cmd_run_tests "$@"; exit $? ;;
+            esac
             ;;
     esac
 

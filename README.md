@@ -139,9 +139,8 @@ start, 6 h progress, resolution) will still surface every incident.
 All findings below come from controlled tests on Darwin 24.6.x
 (macOS 2026 hardware) with real external SATA enclosures (HGST
 HUH721010ALN604, WDC WD100PURZ-85W86Y0, etc.) plus `hdiutil`-attached
-disk images for control comparisons. Test harnesses live under
-`tests/raid-behavior.sh` (disk images) and `tests/raid-behavior-real.sh`
-(real disks; physical cable yank required).
+disk images for control comparisons. The two scripts that drove them are
+described under "Test harnesses", below.
 
 ### 1. The kernel state machine on real disks
 
@@ -730,12 +729,20 @@ miss on a scroll.
 
 ## Test harnesses
 
-`my-appleRAID run-tests [<FILTER>]` runs the built-in self-tests -- with a
-FILTER, only those whose name holds it (`run-tests site_conf`). They run
-in a throw-away sandbox with a stub mail sender: no disks are touched and
-no real mail is sent.
+`my-appleRAID --run-tests [<filter>]` runs the built-in self-tests -- with a
+filter, only those whose name holds it (`--run-tests site_conf`). Each runs
+in a throw-away folder of its own with a stub mail sender: no disks are
+touched and no real mail is sent. The output is TAP (`1..N`, then one `ok` or
+`not ok` per test), then each test's checks, then the counts; the exit status
+is 0 only when every test passed. `--list` prints the titles and runs none,
+`--titles <file>` runs exactly the titles the file lists. They run in
+parallel, one block per core or `$TESTS_JOBS`.
 
-Two scripts live in `tests/`:
+`my-appleRAID.tests.links` ties a test to code it depends on without naming
+it, for `my-rollout gate`, which picks the tests a change needs.
+
+The findings above were measured with two scripts that are not part of this
+repository:
 
 - **`raid-behavior.sh`** — builds 200 MB hdiutil disk-image mirrors,
   runs three timing scenarios using `hdiutil detach -force` to

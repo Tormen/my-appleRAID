@@ -1,0 +1,36 @@
+# my-appleRAID's commit gate (my-rollout gate): a test tied to a definition it depends on without naming it
+# <definition> TAB <test title> TAB <the case> -- py/my-rollout's README.md, "The commit gate"
+launcher	t_test_mail	runs my-appleRAID as a program: the settings at the top and the dispatch are the launcher's lines
+launcher	t_install_daemon_program	runs my-appleRAID as a program: the settings at the top and the dispatch are the launcher's lines
+launcher	t_daemon_status_judges_last_pass	runs my-appleRAID as a program: the settings at the top and the dispatch are the launcher's lines
+launcher	t_health_cpu_budget	runs my-appleRAID as a program: the settings at the top and the dispatch are the launcher's lines
+launcher	t_install_daemon_comment	runs my-appleRAID as a program: the settings at the top and the dispatch are the launcher's lines
+launcher	t_daemon_needs_root	runs my-appleRAID as a program: the settings at the top and the dispatch are the launcher's lines
+launcher	t_version_counts_from_the_release	runs my-appleRAID as a program: the settings at the top and the dispatch are the launcher's lines
+launcher	t_version_stamp_is_in_every_clone	runs my-appleRAID as a program: the settings at the top and the dispatch are the launcher's lines
+launcher	t_run_tests_house_form	runs my-appleRAID as a program: the settings at the top and the dispatch are the launcher's lines
+launcher	t_optsets_prompt_tab	sources every line before install_zsh_completions: the settings at the top are the launcher's
+main	t_test_mail	reaches it only through a run of my-appleRAID
+main	t_install_daemon_program	reaches it only through a run of my-appleRAID
+main	t_daemon_status_judges_last_pass	reaches it only through a run of my-appleRAID
+main	t_health_cpu_budget	reaches it only through a run of my-appleRAID
+main	t_install_daemon_comment	reaches it only through a run of my-appleRAID
+main	t_daemon_needs_root	reaches it only through a run of my-appleRAID
+main	t_version_counts_from_the_release	reaches it only through a run of my-appleRAID
+main	t_version_stamp_is_in_every_clone	reaches it only through a run of my-appleRAID
+main	t_run_tests_house_form	reaches it only through a run of my-appleRAID
+cmd_test_mail	t_test_mail	reaches it only through a run of my-appleRAID --test-mail
+cmd_install_daemon	t_install_daemon_program	reaches it only through a run of my-appleRAID install-daemon
+cmd_install_daemon	t_install_daemon_comment	reaches it only through a run of my-appleRAID install-daemon
+cmd_install_daemon	t_daemon_needs_root	reaches it only through a run of my-appleRAID install-daemon
+cmd_daemon_status	t_daemon_status_judges_last_pass	reaches it only through a run of my-appleRAID daemon-status
+cmd_health	t_health_cpu_budget	reaches it only through a run of my-appleRAID health
+cmd_version	t_version_counts_from_the_release	reaches it only through a run of my-appleRAID --version
+cmd_version	t_version_stamp_is_in_every_clone	reaches it only through a run of my-appleRAID --version
+script_version_string	t_version_counts_from_the_release	reaches it only through a run of my-appleRAID --version
+script_version_string	t_version_stamp_is_in_every_clone	reaches it only through a run of my-appleRAID --version
+cmd_run_tests	t_run_tests_house_form	reaches it only through a run of my-appleRAID --run-tests
+_run_one_test	t_run_tests_house_form	reaches it only through a run of my-appleRAID --run-tests
+cmd_help	t_run_tests_house_form	reaches it only through a run of my-appleRAID --help
+show_subcmd_help	t_run_tests_house_form	reaches it only through a run of my-appleRAID daemon-status --help
+install_zsh_completions	t_run_tests_house_form	reaches it only through a run of my-appleRAID, which installs the completion
