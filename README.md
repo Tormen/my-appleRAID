@@ -690,6 +690,10 @@ forensic dump of `diskutil info`, `diskutil list`, `smartctl -i`,
 `smartctl -a` with the exact command line above each block — useful
 when investigating an alert or comparing pre/post a hardware change).
 
+`baseline-disks` and `baseline-sets` are replaced whole or not at all: an
+update that meets a disk without a readable identifier, or a `diskutil`
+that cannot list the sets, fails and leaves the old file as it was.
+
 A missing disk or set stays in the baseline, and is reported, until
 `baseline --update` takes what is attached as the new baseline. The
 automatic updates (`AUTO_BASELINE_FOR_*`) change one entry each -- the
