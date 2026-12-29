@@ -690,6 +690,13 @@ forensic dump of `diskutil info`, `diskutil list`, `smartctl -i`,
 `smartctl -a` with the exact command line above each block — useful
 when investigating an alert or comparing pre/post a hardware change).
 
+A missing disk or set stays in the baseline, and is reported, until
+`baseline --update` takes what is attached as the new baseline. The
+automatic updates (`AUTO_BASELINE_FOR_*`) change one entry each -- the
+disk or set that is new, or the set just created, renamed or destroyed --
+and leave every other line. A member of `OPTIONAL_DISK_SETS` is never
+added.
+
 The interactive optsets manager prompts before launching when
 `baseline --update` is run with no scope flags; it auto-skips when
 stdin is not a TTY (daemon path).

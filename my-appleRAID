@@ -1734,6 +1734,39 @@ baseline_write_sets() {
     } > "$f"
 }
 
+# One set name leaves the baseline, one comes in ("" for none); every other
+# line stays, so a set missing at this moment is still expected. A name that
+# another existing set still has does not leave.
+# Args: <name that leaves> <name that comes in>
+baseline_change_sets() {
+    f=$(baseline_sets_file)
+    [ -f "$f" ] || { baseline_write_sets; return; }
+    _bc_drop="$1"
+    if [ -n "$_bc_drop" ] && [ -n "$(raid_name_to_uuid "$_bc_drop")" ]; then
+        _bc_drop=""
+    fi
+    _bc_tmp=$(_mktemp_scratch baseline-change) || return 1
+    # The names go through the environment: awk -v would read a backslash in them.
+    # shellcheck disable=SC2016  # awk's own $0
+    if DROP="$_bc_drop" ADD="$2" NOW="$(now_iso)" awk '
+        /^# Written: / { $0 = "# Written: " ENVIRON["NOW"] }
+        NF == 0 || ($0 != ENVIRON["DROP"] && $0 != ENVIRON["ADD"])
+        END { if (ENVIRON["ADD"] != "") print ENVIRON["ADD"] }
+    ' "$f" > "$_bc_tmp" && _baseline_replace "$_bc_tmp" "$f"; then
+        return 0
+    fi
+    rm -f "$_bc_tmp"
+    log_warn "Could not change $f; it stays as it was"
+    return 1
+}
+
+# Put a finished scratch file in a baseline's place, readable by everyone as
+# the baselines are.
+# Args: <scratch file> <baseline file>
+_baseline_replace() {
+    chmod 0644 "$1" && mv -f "$1" "$2"
+}
+
 # Identifier policy.
 #
 # On-disk tag types (recorded into baseline-disks):
@@ -2042,6 +2075,47 @@ _disk_baseline_id_uncached() {
     _disk_all_baseline_ids_uncached "$1" 2>/dev/null | head -n 1
 }
 
+# Every tag an attached disk shows now, space-separated, in priority order.
+_baseline_disk_tags() {
+    if [ -n "${_DISKID_CACHE_FILE:-}" ] && [ -f "$_DISKID_CACHE_FILE" ]; then
+        awk -F'|' -v b="$1" '
+            $1==b && $2!="__NONE__" { printf "%s ", $2 }
+        ' "$_DISKID_CACHE_FILE"
+    else
+        _disk_all_baseline_ids_uncached "$1" 2>/dev/null \
+            | awk 'NF>0 {printf "%s ", $0}'
+    fi | sed 's/[[:space:]]*$//'
+}
+
+# The line baseline-disks holds for an attached disk; dies without a tag.
+# Args: <bsd> <its tags>
+_baseline_disk_line() {
+    model=$(diskutil info "/dev/$1" 2>/dev/null \
+        | awk -F': +' '/Device \/ Media Name:/ {print $2; exit}' \
+        | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    size=$(diskutil info "/dev/$1" 2>/dev/null \
+        | awk -F': +' '/Disk Size:/ {print $2; exit}' \
+        | awk '{print $1, $2}' \
+        | sed 's/[[:space:]]*$//')
+    if [ -z "$2" ]; then
+        die "Cannot baseline disk $1 (size: ${size:-unknown}, model: ${model:-unknown}):
+no stable on-disk identifier is readable (tried SN, WWN, PART, MBRSIG).
+
+A baselined disk must expose at least one on-disk identifier; without
+one, the matcher has no way to confirm presence after replug. Likely
+causes:
+  - smartctl can't read SN/WWN for this disk (USB bridge that hides
+    IDENTIFY pass-through) AND the disk has no partition table (raw
+    or wiped).
+  - The disk uses a non-GPT, non-MBR partition scheme my-appleRAID
+    doesn't recognize.
+
+To proceed: either partition the disk (gpt scheme), use an enclosure
+that exposes SAT passthrough, or exclude this disk from REQUIRED_DISKS."
+    fi
+    printf '%-44s # %-7s %-9s %s\n' "$2" "$1" "${size:-?}" "${model:-?}"
+}
+
 # Write the currently-attached physical disks to the baseline file.
 # Each line records EVERY readable on-disk identifier for the disk,
 # whitespace-separated, before a trailing '# <bsd>  <size>  <model>'
@@ -2097,40 +2171,8 @@ baseline_write_disks() {
         list_all_physical_disks > "$_tmp_dl"
         while IFS= read -r d; do
             [ -n "$d" ] || continue
-            # All readable tags for this disk, in priority order.
-            tags=""
-            if [ -n "${_DISKID_CACHE_FILE:-}" ] && [ -f "$_DISKID_CACHE_FILE" ]; then
-                tags=$(awk -F'|' -v b="$d" '
-                    $1==b && $2!="__NONE__" { printf "%s ", $2 }
-                ' "$_DISKID_CACHE_FILE" | sed 's/[[:space:]]*$//')
-            else
-                tags=$(_disk_all_baseline_ids_uncached "$d" 2>/dev/null \
-                    | awk 'NF>0 {printf "%s ", $0}' \
-                    | sed 's/[[:space:]]*$//')
-            fi
-            model=$(diskutil info "/dev/$d" 2>/dev/null \
-                | awk -F': +' '/Device \/ Media Name:/ {print $2; exit}' \
-                | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-            size=$(diskutil info "/dev/$d" 2>/dev/null \
-                | awk -F': +' '/Disk Size:/ {print $2; exit}' \
-                | awk '{print $1, $2}' \
-                | sed 's/[[:space:]]*$//')
-            if [ -z "$tags" ]; then
-                die "Cannot baseline disk $d (size: ${size:-unknown}, model: ${model:-unknown}):
-no stable on-disk identifier is readable (tried SN, WWN, PART, MBRSIG).
-
-A baselined disk must expose at least one on-disk identifier; without
-one, the matcher has no way to confirm presence after replug. Likely
-causes:
-  - smartctl can't read SN/WWN for this disk (USB bridge that hides
-    IDENTIFY pass-through) AND the disk has no partition table (raw
-    or wiped).
-  - The disk uses a non-GPT, non-MBR partition scheme my-appleRAID
-    doesn't recognize.
-
-To proceed: either partition the disk (gpt scheme), use an enclosure
-that exposes SAT passthrough, or exclude this disk from REQUIRED_DISKS."
-            fi
+            tags=$(_baseline_disk_tags "$d")
+            _line=$(_baseline_disk_line "$d" "$tags") || exit 1
             # Skip if any tag is governed by an optset: presence of those
             # disks is checked by the rotation rules (a)+(b), not the
             # plain baseline-disks presence check.
@@ -2147,10 +2189,39 @@ that exposes SAT passthrough, or exclude this disk from REQUIRED_DISKS."
                     continue
                 fi
             fi
-            printf '%-44s # %-7s %-9s %s\n' "$tags" "$d" "${size:-?}" "${model:-?}"
+            printf '%s\n' "$_line"
         done < "$_tmp_dl"
         rm -f "$_tmp_dl"
     } > "$f"
+}
+
+# Add one attached disk to the baseline; every other line stays, so a disk
+# missing at this moment is still expected. A line whose tags the disk shows
+# all of (written while fewer of them were readable) is this disk's old line
+# and gives way; one tag it does not show, and the line is another disk's.
+# Args: <bsd>
+baseline_add_disk() {
+    f=$(baseline_disks_file)
+    [ -f "$f" ] || { baseline_write_disks; return; }
+    _ba_tags=$(_baseline_disk_tags "$1")
+    _ba_new=$(_baseline_disk_line "$1" "$_ba_tags") || return 1
+    _ba_tmp=$(_mktemp_scratch baseline-change) || return 1
+    # shellcheck disable=SC2016  # awk's own $0
+    if TAGS="$_ba_tags" NEW="$_ba_new" NOW="$(now_iso)" awk '
+        BEGIN { n = split(ENVIRON["TAGS"], t, " "); for (i = 1; i <= n; i++) shown[t[i]] = 1 }
+        /^# Written: / { $0 = "# Written: " ENVIRON["NOW"] }
+        NF == 0 || /^#/ { print; next }
+        {
+            tags = $0; sub(/#.*/, "", tags); n = split(tags, t, " ")
+            for (i = 1; i <= n; i++) if (!(t[i] in shown)) { print; next }
+        }
+        END { print ENVIRON["NEW"] }
+    ' "$f" > "$_ba_tmp" && _baseline_replace "$_ba_tmp" "$f"; then
+        return 0
+    fi
+    rm -f "$_ba_tmp"
+    log_warn "Could not change $f; it stays as it was"
+    return 1
 }
 
 # Map a tagged baseline id back to the currently-attached /dev/diskN
@@ -3014,7 +3085,8 @@ _sweep_stale_state_health() {
 
     # 2. Ephemeral per-tick scratch files not owned by the current tick.
     for _f in "$STATE_DIR"/seen.?????? "$STATE_DIR"/.diskid-cache.* "$STATE_DIR"/.health-runlog.* \
-              "$STATE_DIR"/.snapshot.* "$STATE_DIR"/.probe.* "$STATE_DIR"/.rawread.*; do
+              "$STATE_DIR"/.snapshot.* "$STATE_DIR"/.probe.* "$STATE_DIR"/.rawread.* \
+              "$STATE_DIR"/.baseline-change.*; do
         [ -f "$_f" ] || continue
         case "$_f" in
             "${SEEN_HASHES_FILE:-/dev/null/never}"|\
@@ -4205,8 +4277,7 @@ check_auto_baseline_sets() {
             log_debug "  set '$name': new (waiting for ${grace}s of continuous presence)"
             if auto_baseline_check "set" "$name" "$grace"; then
                 log_info "Auto-baselining new RAID set: $name (present >= ${grace}s)"
-                baseline_write_sets
-                auto_baseline_clear "set" "$name"
+                baseline_change_sets "" "$name" && auto_baseline_clear "set" "$name"
             fi
         fi
     done
@@ -4220,7 +4291,8 @@ check_auto_baseline_sets() {
 }
 
 # Auto-baseline for disks: same logic as sets, but for physical disk
-# identifiers.
+# identifiers. A member of OPTIONAL_DISK_SETS is no candidate: its presence
+# is check_optional_disk_sets' to judge.
 check_auto_baseline_disks() {
     if [ "${AUTO_BASELINE_FOR_DISKS_ON_HEALTH:-no}" != "yes" ]; then
         log_debug "Auto-baseline disks skipped: AUTO_BASELINE_FOR_DISKS_ON_HEALTH=${AUTO_BASELINE_FOR_DISKS_ON_HEALTH:-no}"
@@ -4252,12 +4324,17 @@ check_auto_baseline_disks() {
         if echo "$current" | grep -qxF "$id"; then
             log_debug "  /dev/$d ($id): already in baseline"
             auto_baseline_clear "disk" "$id"
+            continue
+        fi
+        optset=$(optional_set_for_bsd "$d")
+        if [ -n "$optset" ]; then
+            log_debug "  /dev/$d ($id): member of optional set $optset, not for the baseline"
+            auto_baseline_clear "disk" "$id"
         else
             log_debug "  /dev/$d ($id): new (waiting for ${grace}s of continuous presence)"
             if auto_baseline_check "disk" "$id" "$grace"; then
                 log_info "Auto-baselining new disk: $d ($id, present >= ${grace}s)"
-                baseline_write_disks
-                auto_baseline_clear "disk" "$id"
+                baseline_add_disk "$d" && auto_baseline_clear "disk" "$id"
             fi
         fi
     done
@@ -5478,12 +5555,11 @@ OPTIONAL_DISK_SET_GRACE_PERIOD=5m
 #                          macOS handles attach/detach itself, so only
 #                          the health poll can observe disk changes)
 #
-# When a trigger fires AND the subsystem uses REQUIRED_*=all, the
-# corresponding baseline file is regenerated from current system state.
-# Items that have been intentionally removed are therefore automatically
-# forgotten on the next matching event (e.g. destroying a set with
-# AUTO_BASELINE_FOR_SETS_ON_DESTROY=yes also removes it from the
-# baseline in the same step).
+# A trigger changes the entry of its own set/disk and no other: ON_CREATE
+# and ON_HEALTH add it, ON_DESTROY removes it. Every other entry stays, so
+# a set/disk that is missing at that moment is still expected, and reported,
+# until 'appleRAID baseline --update' takes what is attached as the new
+# baseline. Members of OPTIONAL_DISK_SETS are never added.
 #
 # Set any key to "no" to require manual 'appleRAID baseline' commands
 # for the corresponding event.
@@ -11303,6 +11379,116 @@ t_health_baselined_disk_is_not_new() {
         [ "$(_tb_said "already in baseline"):$(_tb_said new)" = "8:1" ]
 }
 
+# The real case: ada, 2026-12-27 09:30:19. An attached member of
+# OPTIONAL_DISK_SETS was taken for a new disk each day, and baseline-disks was
+# written anew from what was attached: a disk missing at that moment was
+# expected no more.
+t_auto_baseline_keeps_missing_disks() {
+    echo " >>> ada 2026-12-27: health wrote the disk baseline anew and forgot a missing disk"
+    mkdir -p "$_T/dq_tmp" "$_T/dq_state"
+    _ta_conf() {
+        printf '%s\n' "STATE_DIR=\"$_T/dq_state\"" "LOG_FILE=\"$_T/dq_state/log\"" 'LOG_LEVEL=debug' \
+            'EMAIL_TO=""' 'ALARM_ENABLED=no' 'SMART_CHECK_ENABLED=no' 'DEFAULT_AUTO_REBUILD=""' \
+            'SELFTEST_SHORT_SCHEDULE=never' 'SELFTEST_LONG_SCHEDULE=never' \
+            'MONITOR_SETS=all' 'MONITOR_DISKS=auto' 'REQUIRED_SETS=all' 'REQUIRED_DISKS=all' \
+            'ALERT_ON_MISSING_SET=yes' 'ALERT_ON_MISSING_DISK=yes' 'MISSING_DISK_GRACE_PERIOD=0' \
+            'AUTO_BASELINE_FOR_DISKS_ON_HEALTH=yes' 'AUTO_BASELINE_GRACE_PERIOD=0' \
+            'DISK_ID_MATCH="ONE-OF(S,W),P"' 'PROBE_VOLUMES=""' "OPTIONAL_DISK_SETS=\"$1\"" > "$_T/dq.conf"
+    }
+    _ta_base="$_T/dq_state/baseline-disks"
+    _ta_ids() { awk 'NF > 0 && !/^#/ { print $1 }' "$_ta_base" | sort | paste -s -d ' ' -; }
+    _ta_seen() { find "$_T/dq_state" -name 'seen-disk-*' | sed 's,.*/seen-disk-,,' | sort | paste -s -d ' ' -; }
+
+    _ta_conf 'rotation/A = PART:00000004-0000-0000-0000-000000000000'
+    _tq_pass normal                      # writes the baseline, without disk4
+    cp "$_ta_base" "$_T/ta_before"
+    _t_check "disk4, in an optional set, is not in the baseline [$(_ta_ids)]" \
+        [ "$(_ta_ids)" = "SN:SERIAL0 SN:SERIAL10 SN:SERIAL13 SN:SERIAL16 SN:SERIAL17 SN:SERIAL5 SN:SERIAL8 SN:SERIAL9" ]
+    _tq_pass unplug17; _tq_pass unplug17; _tq_rc=$?
+    _t_check "disk17 unplugged, disk4 attached: two passes leave baseline-disks as it was [$(_ta_ids)]" \
+        cmp -s "$_T/ta_before" "$_ta_base"
+    _t_check "  disk4 is no new disk: no seen-disk file [$(_ta_seen)], no auto-baselining [$(grep -c 'Auto-baselining' "$_T/dq_state/log")]" \
+        sh -c '[ -z "$1" ] && ! grep -q Auto-baselining "$2"' _ "$(_ta_seen)" "$_T/dq_state/log"
+    _t_check "  disk17 is reported missing [rc $_tq_rc]" \
+        sh -c '[ "$1" -eq 2 ] && grep -q "SN:SERIAL17" "$2"' _ "$_tq_rc" "$_T/dq_out"
+
+    # A disk that IS new (SN:SERIAL8), while SN:SERIAL88 and disk17 are missing
+    rm -rf "$_T/dq_state"; mkdir -p "$_T/dq_state"
+    _ta_conf ''
+    _tq_pass swap8
+    _tq_pass unplug17; _tq_pass unplug17
+    _t_check "a new disk comes in, the two missing ones stay [$(_ta_ids)]" \
+        [ "$(_ta_ids)" = "SN:SERIAL0 SN:SERIAL10 SN:SERIAL13 SN:SERIAL16 SN:SERIAL17 SN:SERIAL4 SN:SERIAL5 SN:SERIAL8 SN:SERIAL88 SN:SERIAL9" ]
+    # shellcheck disable=SC2012  # a mode, not a name
+    _t_check "  readable by everyone [$(ls -l "$_ta_base" | cut -c 1-10)], no scratch file left" \
+        sh -c '[ "$(ls -l "$1" | cut -c 1-10)" = "-rw-r--r--" ] && [ -z "$(find "$2" -name ".baseline-change*")" ]' _ "$_ta_base" "$_T/dq_state"
+    cp "$_ta_base" "$_T/ta_before"
+    _tq_pass unplug17; _tq_rc=$?
+    _t_check "  the next pass changes nothing and reports both [rc $_tq_rc]" \
+        sh -c '[ "$1" -eq 2 ] && cmp -s "$2" "$3" && grep -q "SN:SERIAL17" "$4" && grep -q "SN:SERIAL88" "$4"' \
+        _ "$_tq_rc" "$_T/ta_before" "$_ta_base" "$_T/dq_out"
+
+    # disk9's line from a time when only its PART was readable, and a missing
+    # disk that disk9 was cloned from, PART included
+    rm -rf "$_T/dq_state"; mkdir -p "$_T/dq_state"
+    _tq_pass normal
+    {
+        grep -v '^SN:SERIAL9 ' "$_ta_base"
+        echo "PART:00000009-0000-0000-0000-000000000000 # disk9 10.0 TB old line"
+        echo "SN:SOURCE WWN:5000c50000000099 PART:00000009-0000-0000-0000-000000000000 # disk9 10.0 TB source"
+    } > "$_T/ta_base" && cp "$_T/ta_base" "$_ta_base"
+    _tq_pass normal; _tq_pass normal
+    _t_check "disk9's old PART-only line gives way to its full one, its missing clone source stays [$(grep 'PART:00000009' "$_ta_base" | cut -d ' ' -f 1 | paste -s -d ' ' -)]" \
+        [ "$(grep 'PART:00000009' "$_ta_base" | cut -d ' ' -f 1 | paste -s -d ' ' -)" = "SN:SOURCE SN:SERIAL9" ]
+}
+
+# The same for sets: a set that comes, goes or is renamed changes its own name
+# in baseline-sets, and no missing set's.
+t_auto_baseline_keeps_missing_sets() {
+    echo " >>> a set baselined, renamed or destroyed: a missing set stays expected"
+    mkdir -p "$_T/dq_tmp" "$_T/dq_state"
+    printf '%s\n' "STATE_DIR=\"$_T/dq_state\"" "LOG_FILE=\"$_T/dq_state/log\"" \
+        'EMAIL_TO=""' 'ALARM_ENABLED=no' 'SMART_CHECK_ENABLED=no' 'DEFAULT_AUTO_REBUILD=""' \
+        'SELFTEST_SHORT_SCHEDULE=never' 'SELFTEST_LONG_SCHEDULE=never' \
+        'MONITOR_SETS=all' 'MONITOR_DISKS=auto' 'REQUIRED_SETS=all' 'REQUIRED_DISKS=none' \
+        'ALERT_ON_MISSING_SET=yes' 'ALERT_ON_MISSING_DISK=no' 'MISSING_SET_GRACE_PERIOD=0' \
+        'AUTO_BASELINE_FOR_SETS_ON_HEALTH=yes' 'AUTO_BASELINE_GRACE_PERIOD=0' \
+        'DISK_ID_MATCH="ONE-OF(S,W),P"' 'PROBE_VOLUMES=""' 'OPTIONAL_DISK_SETS=""' > "$_T/dq.conf"
+    _ts_base="$_T/dq_state/baseline-sets"
+    _ts_names() { grep -v '^#' "$_ts_base" | paste -s -d ' ' -; }
+    printf '%s\n' '# appleRAID baseline' mirror_1 mirror_2 unplugged > "$_ts_base"
+    _tq_pass normal; _tq_pass normal; _tq_rc=$?
+    _t_check "health adds the new mirror_3, the missing set stays [$(_ts_names)]" \
+        [ "$(_ts_names)" = "mirror_1 mirror_2 unplugged mirror_3" ]
+    _t_check "  and is reported [rc $_tq_rc]" \
+        sh -c '[ "$1" -eq 2 ] && grep -q "unplugged" "$2"' _ "$_tq_rc" "$_T/dq_out"
+
+    # <sets that exist now> <name that leaves> <name that comes in>
+    _ts_change() {
+        # shellcheck disable=SC2329  # baseline_change_sets asks it
+        (
+            STATE_DIR="$_T/dq_state"; LOG_FILE="$_T/dq_state/log"; _ts_live="$1"
+            diskutil() { for _tl in $_ts_live; do printf 'Name:                 %s\nUnique ID:            U-%s\n' "$_tl" "$_tl"; done; }
+            baseline_change_sets "$2" "$3"
+        ) > "$_T/ts_out" 2>&1
+    }
+    _ts_change "mirror_1 new_2 mirror_3" mirror_2 new_2
+    _t_check "mirror_2 renamed new_2: its name alone changes [$(_ts_names)]" \
+        [ "$(_ts_names)" = "mirror_1 unplugged mirror_3 new_2" ]
+    _ts_change "new_2 mirror_3" mirror_1 ""
+    _t_check "mirror_1 destroyed: its name alone leaves [$(_ts_names)]" \
+        [ "$(_ts_names)" = "unplugged mirror_3 new_2" ]
+    _ts_change "new_2 mirror_3" mirror_3 ""
+    _t_check "one of two sets named mirror_3 destroyed: the name stays [$(_ts_names)]" \
+        [ "$(_ts_names)" = "unplugged mirror_3 new_2" ]
+    _ts_change "" "" 'a\tb & .*'
+    _t_check "a name with a backslash comes in as it is [$(tail -n 1 "$_ts_base")]" \
+        grep -qxF 'a\tb & .*' "$_ts_base"
+    rm -f "$_ts_base"
+    _ts_change "mirror_1 mirror_3" "" mirror_3
+    _t_check "no baseline yet: written from what exists [$(_ts_names)]" [ "$(_ts_names)" = "mirror_1 mirror_3" ]
+}
+
 # The Dec 29 wedge capture had eight successful raw reads, then
 # reported that the collector itself did not answer.
 t_wedge_raw_reads_finish() {
@@ -11762,7 +11948,8 @@ _run_list() {
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
                  t_optsets_prompt_tab t_diskid_cache_hygiene t_health_asks_diskutil_once \
-                 t_health_baselined_disk_is_not_new t_volume_wedge_caught_live t_volume_wedge_alert_grace \
+                 t_health_baselined_disk_is_not_new t_auto_baseline_keeps_missing_disks \
+                 t_auto_baseline_keeps_missing_sets t_volume_wedge_caught_live t_volume_wedge_alert_grace \
                  t_selftest_started_once_per_window t_selftest_empty_schedule_is_never \
                  t_smartctl_probe_skips_a_disk_without_serial \
                  t_version_counts_from_the_release t_version_stamp_is_in_every_clone \
@@ -14184,8 +14371,8 @@ cmd_create() {
     # health daemon's REQUIRED_SETS=all check knows about it right away.
     if [ "${AUTO_BASELINE_FOR_SETS_ON_CREATE:-no}" = "yes" ]; then
         state_init 2>/dev/null || true
-        baseline_write_sets
-        info "auto-baseline: '$name' added to $(baseline_sets_file)"
+        baseline_change_sets "" "$name" \
+            && info "auto-baseline: '$name' added to $(baseline_sets_file)"
     else
         info "tip: if you're using the health daemon with REQUIRED_SETS=all, run:"
         info "       $SCRIPT_NAME baseline --update --sets"
@@ -15323,8 +15510,8 @@ EOF
     if [ "${AUTO_BASELINE_FOR_SETS_ON_CREATE:-no}" = "yes" ] \
        || [ "${AUTO_BASELINE_FOR_SETS_ON_DESTROY:-no}" = "yes" ]; then
         state_init 2>/dev/null || true
-        baseline_write_sets
-        info "auto-baseline: $(baseline_sets_file) updated (name changed)"
+        baseline_change_sets "$old_name" "$new_name" \
+            && info "auto-baseline: $(baseline_sets_file) updated (name changed)"
     else
         info "tip: if you're using the health daemon with REQUIRED_SETS=all, run:"
         info "       $SCRIPT_NAME baseline --update --sets"
@@ -15356,6 +15543,7 @@ cmd_destroy() {
     # extended info before the user even confirms.
     _name=$(diskutil appleRAID list "$SELECTED_UUID" 2>/dev/null \
         | awk -F': +' '/^Name:/ {v=$2; sub(/[[:space:]]+$/,"",v); print v; exit}')
+    destroyed_name="$_name"
     step "DESTROY RAID set${_name:+ '$_name'} ($SELECTED_UUID)"
     if [ -n "$_name" ]; then
         cmd_list "$_name"
@@ -15400,11 +15588,8 @@ cmd_destroy() {
     cfg_load 2>/dev/null || true
     if [ "${AUTO_BASELINE_FOR_SETS_ON_DESTROY:-no}" = "yes" ]; then
         state_init 2>/dev/null || true
-        # Re-snapshot whatever sets remain - the destroyed one is now gone
-        # from `diskutil appleRAID list`, so baseline_write_sets will
-        # simply not include it.
-        baseline_write_sets
-        info "auto-baseline: $(baseline_sets_file) updated (destroyed set removed)"
+        baseline_change_sets "$destroyed_name" "" \
+            && info "auto-baseline: $(baseline_sets_file) updated (destroyed set removed)"
     else
         info "tip: if you're using the health daemon with REQUIRED_SETS=all, run:"
         info "       $SCRIPT_NAME baseline --update --sets"
