@@ -1140,7 +1140,8 @@ cfg_set_defaults() {
 
     # --- Volume answers ---
     PROBE_VOLUMES="all"                    # "all"=local volumes under /Volumes | comma-list of mountpoints | "" (disabled)
-    PROBE_TIMEOUT=10                       # a volume that lists no root within this is hung (crit + capture)
+    PROBE_TIMEOUT=10                       # capture a volume that has not answered in this time
+    VOLUME_PROBE_GRACE_PERIOD=2m           # minimum probe age before a still-silent volume alerts
 
     # --- Optional disk sets (SETs of GROUPs of DISKs) ---
     # Built for ROTATING EXTRA BACKUP DISK SETS (off-site rotation),
@@ -1348,6 +1349,7 @@ _EOF
     MISSING_SET_GRACE_PERIOD=$(parse_duration "$MISSING_SET_GRACE_PERIOD" "MISSING_SET_GRACE_PERIOD")
     MISSING_DISK_GRACE_PERIOD=$(parse_duration "$MISSING_DISK_GRACE_PERIOD" "MISSING_DISK_GRACE_PERIOD")
     PROBE_TIMEOUT=$(parse_duration "$PROBE_TIMEOUT" "PROBE_TIMEOUT")
+    VOLUME_PROBE_GRACE_PERIOD=$(parse_duration "$VOLUME_PROBE_GRACE_PERIOD" "VOLUME_PROBE_GRACE_PERIOD")
     OPTIONAL_DISK_SET_GRACE_PERIOD=$(parse_duration "${OPTIONAL_DISK_SET_GRACE_PERIOD:-300}" "OPTIONAL_DISK_SET_GRACE_PERIOD")
     AUTO_BASELINE_GRACE_PERIOD=$(parse_duration "$AUTO_BASELINE_GRACE_PERIOD" "AUTO_BASELINE_GRACE_PERIOD")
     return 0
@@ -4546,16 +4548,20 @@ $_rr_jobs
 EOF
 }
 
-# Capture, once, what the machine does while volumes hang: $1 is the
-# probe's result lines. Prints the capture folder, or nothing when none
-# could be made (said in the log).
+# Name the capture by probe start time so a later pass can link to it.
+_wedge_capture_dir() {
+    printf '%s/wedge/%s\n' "$STATE_DIR" "$(date -r "$1" +%Y-%m-%d_%H%M%S)"
+}
+
+# Capture what the machine does while volumes hang. $1 is the capture
+# directory and $2 is the pass's probe results.
 _wedge_capture() {
-    _wc_dir="$STATE_DIR/wedge/$(date +%Y-%m-%d_%H%M%S)"
+    _wc_dir="$1"
     if ! mkdir -p "$_wc_dir" 2>/dev/null; then
         log_warn "wedge capture: cannot create $_wc_dir"
         return 0
     fi
-    printf '%s\n' "$1" > "$_wc_dir/volumes.txt"
+    printf '%s\n' "$2" > "$_wc_dir/volumes.txt"
     _run_bounded 10 "$_wc_dir/ps-U.txt" _wedge_ps_u
     if [ "$(id -u)" -eq 0 ]; then
         _run_bounded 60 "$_wc_dir/spindump.out" spindump -notarget 5 10 -o "$_wc_dir/spindump.txt"
@@ -4565,7 +4571,6 @@ _wedge_capture() {
     _run_bounded 10 "$_wc_dir/iostat.txt" iostat -d -c 3 -w 1
     _run_bounded $((PROBE_TIMEOUT + 20)) "$_wc_dir/rawread.txt" _wedge_raw_reads
     log_error "wedge capture: $_wc_dir"
-    printf '%s\n' "$_wc_dir"
 }
 
 check_volume_answers() {
@@ -4578,7 +4583,8 @@ check_volume_answers() {
     _cv_now=$(date +%s)
     _cv_boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n -E 's/^\{ sec = ([0-9]+),.*/\1/p')
     _cv_started=""   # pid|mp|output file, one per line
-    _cv_hung=""      # mp|seconds without an answer, one per line
+    _cv_hung=""      # mp|seconds without an answer|start, one per line
+    _cv_new_hang=0
     _cv_keep=""      # the record's next content: pid|start|mp|output file
     while IFS= read -r _cv_mp; do
         # A probe of an earlier pass still hanging on this volume: no
@@ -4590,7 +4596,7 @@ check_volume_answers() {
             _cv_ostart=$(printf '%s' "$_cv_old" | cut -d'|' -f2)
             if [ ! -e "$_cv_of.rc" ] && [ "$_cv_ostart" -ge "${_cv_boot:-0}" ] \
                && kill -0 "$_cv_opid" 2>/dev/null; then
-                _cv_hung="$_cv_hung$_cv_mp|$((_cv_now - _cv_ostart))
+                _cv_hung="$_cv_hung$_cv_mp|$((_cv_now - _cv_ostart))|$_cv_ostart
 "
                 _cv_keep="$_cv_keep$_cv_old
 "
@@ -4612,7 +4618,8 @@ EOF
         [ -n "$_cv_pid" ] || continue
         if printf '%s\n' "$_cv_left" | grep -qxF "$_cv_f.rc"; then
             # Left running, never waited on; its files stay while recorded.
-            _cv_hung="$_cv_hung$_cv_mp|$PROBE_TIMEOUT
+            _cv_new_hang=1
+            _cv_hung="$_cv_hung$_cv_mp|$PROBE_TIMEOUT|$_cv_now
 "
             _cv_keep="$_cv_keep$_cv_pid|$_cv_now|$_cv_mp|$_cv_f
 "
@@ -4641,38 +4648,47 @@ EOF
     printf '%s' "$_cv_keep" > "$_cv_rec.tmp" && mv -f "$_cv_rec.tmp" "$_cv_rec"
     [ -n "$_cv_hung" ] || return 0
 
-    # Capture once per pass, and only when some volume is NEWLY hung.
-    _cv_new=0
-    while IFS='|' read -r _cv_mp _cv_secs; do
-        [ -n "$_cv_mp" ] || continue
-        _cv_results="$_cv_results$_cv_mp: no answer for ${_cv_secs}s
+    # Capture when the probe first times out, while there is evidence.
+    if [ "$_cv_new_hang" = 1 ]; then
+        while IFS='|' read -r _cv_mp _cv_secs _cv_start; do
+            [ -n "$_cv_mp" ] || continue
+            _cv_results="$_cv_results$_cv_mp: no answer for ${_cv_secs}s
 "
-        [ -n "$(state_get "$(problem_hash "volume-hung" "$_cv_mp" "no-answer")")" ] || _cv_new=1
-    done <<EOF
+        done <<EOF
 $_cv_hung
 EOF
-    _cv_body=""
-    if [ "$_cv_new" = "1" ]; then
-        _cv_cap=$(_wedge_capture "$_cv_results")
-        if [ -n "$_cv_cap" ]; then
-            _cv_body="Capture: $_cv_cap
+        _wedge_capture "$(_wedge_capture_dir "$_cv_now")" "$_cv_results"
+    fi
+
+    while IFS='|' read -r _cv_mp _cv_secs _cv_start <&3; do
+        [ -n "$_cv_mp" ] || continue
+        log_warn "Volume '$_cv_mp': no answer for ${_cv_secs}s (ls -a)"
+        _cv_hash=$(problem_hash "volume-hung" "$_cv_mp" "no-answer")
+        _cv_existing=$(state_get "$_cv_hash")
+        # A short stall leaves a capture and a log entry. Registering it
+        # as a problem here would also send a recovery mail on the next pass.
+        if [ -z "$_cv_existing" ] && [ "$_cv_secs" -lt "$VOLUME_PROBE_GRACE_PERIOD" ]; then
+            continue
+        fi
+        _cv_body=""
+        if [ -z "$_cv_existing" ]; then
+            _cv_cap=$(_wedge_capture_dir "$_cv_start")
+            if [ -s "$_cv_cap/volumes.txt" ]; then
+                _cv_body="Capture: $_cv_cap
 
 Volumes:
-$_cv_results
+$(cat "$_cv_cap/volumes.txt")
+
 Processes in state U (ps):
 $(head -n 40 "$_cv_cap/ps-U.txt")
 
 Raw reads of the external disks:
 $(cat "$_cv_cap/rawread.txt")"
+            fi
         fi
-    fi
-    while IFS='|' read -r _cv_mp _cv_secs <&3; do
-        [ -n "$_cv_mp" ] || continue
-        log_warn "Volume '$_cv_mp': no answer for ${_cv_secs}s (ls -a)"
-        h=$(problem_hash "volume-hung" "$_cv_mp" "no-answer")
-        seen_add "$h"
+        seen_add "$_cv_hash"
         handle_problem "volume-hung" "$_cv_mp" "no-answer" "crit" \
-            "Volume '$_cv_mp' does not answer (ls -a, PROBE_TIMEOUT ${PROBE_TIMEOUT}s)" "$_cv_body"
+            "Volume '$_cv_mp' does not answer (ls -a, ${_cv_secs}s without an answer)" "$_cv_body"
     done 3<<EOF
 $_cv_hung
 EOF
@@ -5024,7 +5040,7 @@ cmd_show_config() {
         REQUIRED_SETS ALERT_ON_MISSING_SET MISSING_SET_SEVERITY MISSING_SET_GRACE_PERIOD \
         MONITOR_DISKS MONITOR_DISKS_EXCLUDE \
         REQUIRED_DISKS ALERT_ON_MISSING_DISK MISSING_DISK_SEVERITY MISSING_DISK_GRACE_PERIOD \
-        PROBE_VOLUMES PROBE_TIMEOUT \
+        PROBE_VOLUMES PROBE_TIMEOUT VOLUME_PROBE_GRACE_PERIOD \
         OPTIONAL_DISK_SETS ALERT_ON_OPTIONAL_DISK_SETS OPTIONAL_DISK_SET_SEVERITY OPTIONAL_DISK_SET_GRACE_PERIOD \
         AUTO_BASELINE_FOR_SETS_ON_CREATE AUTO_BASELINE_FOR_SETS_ON_DESTROY \
         AUTO_BASELINE_FOR_SETS_ON_HEALTH AUTO_BASELINE_FOR_DISKS_ON_HEALTH \
@@ -5275,11 +5291,10 @@ MISSING_DISK_GRACE_PERIOD=5m
 
 # --- Volume answers ----------------------------------------------------
 
-# Volumes whose root must list (ls -a) within PROBE_TIMEOUT. One that
-# does not is hung: crit alert, and on a NEW hang one capture into
-# STATE_DIR/wedge/<stamp>/ (processes in state U, spindump, iostat, a raw
-# read of each external disk). A probe still hanging at the next pass is
-# reused, never started again.
+# List each volume's root (ls -a). A probe still running after
+# PROBE_TIMEOUT is logged and captured in STATE_DIR/wedge/<stamp>/
+# (processes in state U, spindump, iostat, a raw read of each external
+# disk). Later passes reuse the probe while it is still running.
 #   "all"                     -> every local volume mounted under /Volumes
 #                                (not nobrowse).
 #   "/Volumes/a,/Volumes/b"   -> explicit list of mountpoints.
@@ -5288,6 +5303,10 @@ PROBE_VOLUMES="all"
 
 # Accepts duration suffixes.
 PROBE_TIMEOUT=10
+
+# Send a critical alert if the same probe is still running this long
+# after it started. Set to 0 to alert at the first probe timeout.
+VOLUME_PROBE_GRACE_PERIOD=2m
 
 
 # --- Disk identifier matching (DISK_ID_MATCH) -----------------------
@@ -11365,7 +11384,7 @@ MOUNT_EOF
         ( _PROBE_LS="$_T/fake-ls"
           iostat() { echo "iostat stub"; }
           spindump() { echo "spindump stub"; }
-          _th_run_health "PROBE_VOLUMES=\"${_tv_list#,}\"" "PROBE_TIMEOUT=1" )
+          _th_run_health "PROBE_VOLUMES=\"${_tv_list#,}\"" "PROBE_TIMEOUT=1" "VOLUME_PROBE_GRACE_PERIOD=0" )
     }
     _tv_rows() { grep -c "does not answer" "$_T/hyg_state/state.db" 2>/dev/null; }
     _tv_caps() { find "$_T/hyg_state/wedge" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' '; }
@@ -11644,6 +11663,95 @@ t_every_test_is_listed_once() {
     sed -n 's/^</        not listed: /p; s/^>/        not defined: /p' "$_T/unlisted"
 }
 
+# Six 10s timeouts on one volume on Dec 28, each cleared by the next pass.
+# Reproduce the day's spacing, then leave the same probe running past 2m.
+t_volume_wedge_alert_grace() {
+    echo " >>> Six short volume stalls produce no mail; a persistent stall still alerts"
+    _tv_mount="$_T/volume"
+    _tv_now=$(date +%s)
+    _tv_base=$_tv_now
+    _tv_hanging=yes
+    mkdir -p "$_tv_mount"
+
+    # Drive health with the probe files it would see at each tick.
+    _tv_grace_pass() (
+        # shellcheck disable=SC2329  # health calls these stubs
+        date() {
+            if [ "$1" = "+%s" ]; then
+                printf '%s\n' "$_tv_now"
+            else
+                command date "$@"
+            fi
+        }
+        # shellcheck disable=SC2329
+        _bg_run() {
+            _bg_pid=$$
+            [ "$_tv_hanging" = yes ] || printf '0\n' > "$1.rc"
+        }
+        # shellcheck disable=SC2329
+        _wait_bounded() {
+            if [ -n "$2" ] && [ ! -e "$2" ]; then
+                printf '%s\n' "$2"
+            fi
+        }
+        # shellcheck disable=SC2329
+        _run_bounded() { printf 'diagnostic fixture\n' > "$2"; }
+        _th_run_health "PROBE_VOLUMES=\"$_tv_mount\"" "PROBE_TIMEOUT=10"
+    )
+    _tv_probe_done() {
+        _tv_file=$(cut -d'|' -f4 "$_T/hyg_state/volume-probes")
+        printf '0\n' > "$_tv_file.rc"
+    }
+    _tv_mails() {
+        awk -v pattern="$1" 'index($0, "(dry) would email: ") && index($0, pattern) { count++ } END { print count+0 }' "$_T/hyg_log"
+    }
+
+    _tv_clean=0
+    for _tv_offset in 0 1500 2340 3720 4980 8160; do
+        _tv_now=$((_tv_base + _tv_offset))
+        _tv_hanging=yes
+        _tv_grace_pass && _tv_clean=$((_tv_clean + 1))
+        _tv_probe_done
+        _tv_now=$((_tv_now + 60))
+        _tv_hanging=no
+        _tv_grace_pass && _tv_clean=$((_tv_clean + 1))
+    done
+    _tv_crit=$(_tv_mails '[appleRAID/crit]')
+    _tv_ok=$(_tv_mails '[appleRAID/OK] Resolved:')
+    _t_check "six short stalls send no crit or recovery mail [$_tv_crit + $_tv_ok]" \
+        [ "$((_tv_crit + _tv_ok))" -eq 0 ]
+    _t_check "all twelve passes have no confirmed problem [$_tv_clean/12]" [ "$_tv_clean" -eq 12 ]
+
+    _tv_now=$((_tv_base + 9000))
+    _tv_hanging=yes
+    _tv_grace_pass
+    _tv_capture="$_T/hyg_state/wedge/$(date -r "$_tv_now" +%Y-%m-%d_%H%M%S)"
+    _t_check "capture exists before the alert" grep -qxF "$_tv_mount: no answer for 10s" "$_tv_capture/volumes.txt"
+    cp "$_T/hyg_state/volume-probes" "$_T/persistent"
+    _tv_now=$((_tv_now + 119))
+    _tv_grace_pass; _tv_rc=$?
+    _t_check "probe still within grace [119s, rc $_tv_rc]" [ "$_tv_rc" -eq 0 ]
+    _tv_now=$((_tv_now + 1))
+    _tv_grace_pass; _tv_rc=$?
+    _t_check "same probe past grace is critical [120s, rc $_tv_rc]" [ "$_tv_rc" -eq 2 ]
+    _t_check "still reuses the original probe" cmp -s "$_T/persistent" "$_T/hyg_state/volume-probes"
+    _tv_captures=$(awk '/wedge capture:/ { count++ } END { print count+0 }' "$_T/hyg_log")
+    _t_check "one capture per stall [$_tv_captures/7]" [ "$_tv_captures" -eq 7 ]
+    _tv_now=$((_tv_now + 60))
+    _tv_grace_pass; _tv_rc=$?
+    _t_check "persistent stall remains critical [180s, rc $_tv_rc]" [ "$_tv_rc" -eq 2 ]
+    _tv_crit=$(_tv_mails '[appleRAID/crit]')
+    _t_check "one critical mail for the persistent stall [$_tv_crit total]" [ "$_tv_crit" -eq 1 ]
+    _tv_probe_done
+    _tv_now=$((_tv_now + 60))
+    _tv_hanging=no
+    _tv_grace_pass; _tv_rc=$?
+    _t_check "answering again clears the problem [rc $_tv_rc]" [ "$_tv_rc" -eq 0 ]
+    _tv_ok=$(_tv_mails '[appleRAID/OK] Resolved:')
+    _t_check "only the persistent stall sends a recovery mail [$_tv_ok total]" [ "$_tv_ok" -eq 1 ]
+    return 0
+}
+
 # The run list, "<title> TAB <its function>" per test, in the order they are
 # numbered: the one place that says which tests there are. A title starting
 # "the suite:" is a test that only reads this file: my-rollout's commit gate
@@ -11654,7 +11762,7 @@ _run_list() {
                  t_site_conf_gives_the_bases_the_search_and_the_offer t_site_conf_cannot_tell_is_an_error t_site_conf_refused_by_the_system_is_an_error_whatever_the_mode_bits \
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
                  t_optsets_prompt_tab t_diskid_cache_hygiene t_health_asks_diskutil_once \
-                 t_health_baselined_disk_is_not_new t_volume_wedge_caught_live \
+                 t_health_baselined_disk_is_not_new t_volume_wedge_caught_live t_volume_wedge_alert_grace \
                  t_selftest_started_once_per_window t_selftest_empty_schedule_is_never \
                  t_smartctl_probe_skips_a_disk_without_serial \
                  t_version_counts_from_the_release t_version_stamp_is_in_every_clone \
@@ -11920,9 +12028,10 @@ ${C_BOLD}COMMANDS${C_RESET}
   ${C_CYAN}health${C_RESET} [--dry-run|--once|-v|--cpu-budget|--disk <N>]
                               Run one monitoring pass. Checks on every
                               call that each volume in PROBE_VOLUMES
-                              answers (a hang: crit + a capture in
-                              STATE_DIR/wedge/) and the RAID set
-                              state. Runs SMART checks
+                              answers and checks the RAID set state.
+                              Captures at PROBE_TIMEOUT and alerts
+                              after VOLUME_PROBE_GRACE_PERIOD if the
+                              probe is still silent. Runs SMART checks
                               once per SMART_POLL_INTERVAL (default:
                               daily). On new/ongoing problems: plays
                               alarm (rate-limited by ALARM_INTERVAL),

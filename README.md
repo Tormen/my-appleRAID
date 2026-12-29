@@ -497,9 +497,8 @@ mental model.
 
 ## Health monitor (`my-appleRAID health`)
 
-The launchd-driven health monitor emits an email **on every state
-transition**, so even with `AutoRebuild=1` (silent self-heal) you
-never lose visibility into incidents:
+The launchd-driven health monitor emails on **confirmed state
+transitions**, including when `AutoRebuild=1`:
 
 - Set Online → **Degraded** (member missing) — `crit` email + sound
   on first detection, then `EMAIL_INTERVAL` (default 4 h) recurring.
@@ -511,14 +510,16 @@ never lose visibility into incidents:
 - Volume **does not answer** — every pass lists each volume in
   `PROBE_VOLUMES` (`all`: every local, browsable mount under `/Volumes`;
   or a comma list; `""` turns it off) in the background, bounded by
-  `PROBE_TIMEOUT` (default 10 s). A volume still silent then is `crit`,
-  one row per volume. The first pass of a hang writes a capture to
-  `STATE_DIR/wedge/<stamp>/` (spindump, processes in state U with their
-  wait channel, iostat, a 4 MB raw read of each external member); the
-  hung `ls` is left running and recorded in `STATE_DIR/volume-probes`,
-  so the next passes reuse it instead of piling up new ones.
-- State clears (member back to Online, set back to Online) — one
-  resolution email (`[appleRAID/OK] Resolved: ...`).
+  `PROBE_TIMEOUT` (default 10 s). A timeout triggers a log entry and a
+  capture in `STATE_DIR/wedge/<stamp>/` (spindump, processes
+  in state U, iostat, and raw reads of external physical disks). Later
+  passes reuse the `ls` recorded in `STATE_DIR/volume-probes`. If a pass
+  finds that probe still running after `VOLUME_PROBE_GRACE_PERIOD`
+  (default 2 min from its start), it raises a `crit` and links to the
+  capture. A stall that clears within the grace period leaves a log and
+  a capture. Set the grace period to `0` for alerts at the first timeout.
+- A reported problem clears — one resolution email
+  (`[appleRAID/OK] Resolved: ...`).
 
 Why two separate intervals: a multi-day full rebuild on a TB-class
 mirror would generate ~30+ recurring emails at the regular 4 h
