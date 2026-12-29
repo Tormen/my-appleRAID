@@ -1670,7 +1670,8 @@ auto_baseline_clear() {
 #
 # Written by 'appleRAID baseline'. If a baseline file doesn't exist
 # when REQUIRED_*=all is active, the 'health' command auto-creates it
-# from current state on first run and logs that it did.
+# from current state and logs that it did; when it cannot, that is a
+# problem it reports (check_first_baseline).
 # ----------------------------------------------------------------------
 baseline_sets_file()  { echo "${STATE_DIR}/baseline-sets";  }
 baseline_disks_file() { echo "${STATE_DIR}/baseline-disks"; }
@@ -1730,7 +1731,8 @@ baseline_write_sets() {
 # What baseline-sets holds for the sets that exist now; fails when diskutil
 # cannot list them.
 _baseline_sets_now() {
-    _bs_list=$(diskutil appleRAID list 2>/dev/null) || return 1
+    _bs_list=$(diskutil appleRAID list 2>/dev/null) \
+        || { errmsg "diskutil cannot list the RAID sets"; return 1; }
     echo "# appleRAID baseline: RAID sets expected to exist."
     echo "# Written: $(now_iso)"
     echo "# Update with: appleRAID baseline --update --sets"
@@ -1773,10 +1775,12 @@ _baseline_replace() {
 }
 
 # Write a baseline whole or not at all: what the command prints takes the
-# file's place only once the command has succeeded.
+# file's place only once the command has succeeded. The reason of a failure is
+# on stderr.
 # Args: <baseline file> <command that prints its content>
 _baseline_write() {
-    _bw_tmp=$(_mktemp_scratch baseline-change) || return 1
+    _bw_tmp=$(_mktemp_scratch baseline-change) \
+        || { errmsg "no scratch file can be created for $1"; return 1; }
     if "$2" > "$_bw_tmp" && _baseline_replace "$_bw_tmp" "$1"; then
         return 0
     fi
@@ -2149,7 +2153,7 @@ baseline_write_disks() {
 #   <tag1> [<tag2> ...]    # <bsd-at-baseline>  <size>  <model>
 #
 # Tags are SN:/WWN:/PART:/MBRSIG:. Fails, naming the disk, at a disk where
-# none is readable, and when no disk is listed at all: what was printed until
+# none is readable, and when diskutil lists no disk: what was printed until
 # then is no baseline. A subshell, so that its exit and trap end only itself.
 _baseline_disks_now() (
     echo "# appleRAID baseline: disks expected to be attached."
@@ -2189,11 +2193,11 @@ _baseline_disks_now() (
     fi
     # Use the multi-row cache (one row per (bsd, tag)) so each disk's
     # complete tag list comes from a single awk lookup.
-    _tmp_dl=$(_mktemp_scratch baseline-change) || exit 1
+    _tmp_dl=$(_mktemp_scratch baseline-change) || die "no scratch file can be created for the disk list"
     trap 'rm -f "$_tmp_dl"' EXIT
     list_all_physical_disks > "$_tmp_dl"
     # A Mac always has a disk: an empty list is one diskutil did not give.
-    [ -s "$_tmp_dl" ] || exit 1
+    [ -s "$_tmp_dl" ] || die "diskutil lists no disk"
     while IFS= read -r d; do
         [ -n "$d" ] || continue
         tags=$(_baseline_disk_tags "$d")
@@ -3601,18 +3605,14 @@ optional_set_for_bsd() {
 #     against attached disks' SMART/system_profiler serial numbers.
 #     STABLE across reboots and replugs.
 #
-# 'all' mode reads the baseline file, which is now serial-keyed.
+# 'all' mode reads the baseline file, which is now serial-keyed;
+# check_first_baseline has written it.
 resolve_required_disks() {
     _raw=$(
         case "${REQUIRED_DISKS:-}" in
             ""|none|NONE)
                 ;;
             all|ALL)
-                f=$(baseline_disks_file)
-                if [ ! -f "$f" ]; then
-                    log_info "No disk baseline yet; creating from current state"
-                    baseline_write_disks
-                fi
                 if baseline_disks_is_legacy 2>/dev/null; then
                     log_warn "baseline-disks is in legacy disk-node format (e.g. 'disk2')."
                     log_warn "Disk-node names are TRANSIENT and shuffle across reboots/replugs."
@@ -3664,18 +3664,14 @@ resolve_required_disks() {
 }
 
 # Resolve REQUIRED_SETS into a concrete list of set NAMES (not UUIDs).
-# Names are more stable across recreations than UUIDs.
+# Names are more stable across recreations than UUIDs. 'all' mode reads the
+# baseline file; check_first_baseline has written it.
 resolve_required_sets() {
     case "${REQUIRED_SETS:-}" in
         ""|none|NONE)
             return 0
             ;;
         all|ALL)
-            f=$(baseline_sets_file)
-            if [ ! -f "$f" ]; then
-                log_info "No set baseline yet; creating from current state"
-                baseline_write_sets
-            fi
             baseline_read_sets
             ;;
         *)
@@ -4035,6 +4031,34 @@ _health_problems_detail() {
         "${C_YELLOW:-}" "${C_RESET:-}"
 }
 
+# REQUIRED_DISKS=all / REQUIRED_SETS=all without a baseline yet: write it from
+# what exists now. While it cannot be written nothing missing would be noticed,
+# so that is a problem of its own, naming the reason; a pass that has the
+# baseline does not see it any more, which resolves it. Returns 1 while there
+# is no baseline.
+# Args: <disk|set> <its REQUIRED_* value> <baseline file> <command that writes it> <severity>
+check_first_baseline() {
+    case "$2" in all|ALL) ;; *) return 0 ;; esac
+    [ ! -f "$3" ] || return 0
+    log_info "No $1 baseline yet; creating from current state"
+    # A subshell: the command may die. No colors, the text goes into a mail.
+    _fb_said=$(C_RED=""; C_RESET=""; "$4" 2>&1) && return 0
+    # Its log lines are in the log already; the rest is the reason, the first
+    # paragraph of it in one line for the summary ("|" separates state fields).
+    _fb_said=$(printf '%s\n' "$_fb_said" \
+        | sed -E '/^[0-9-]+ [0-9:]+ \[[a-z]+\] /d; s/^\[FAIL\] //')
+    _fb_why=$(printf '%s\n' "$_fb_said" | awk 'NF == 0 { exit } { print }' | tr '\n|' '  ' | sed 's/ *$//')
+    h=$(problem_hash "baseline-unwritten" "$1" "not-written")
+    seen_add "$h"
+    handle_problem "baseline-unwritten" "$1" "not-written" "$5" \
+        "The first $1 baseline cannot be written, no missing $1 is noticed: ${_fb_why:-no reason given}" \
+        "$_fb_said
+
+Not written: $3
+Every health pass tries again; this problem resolves once it is written."
+    return 1
+}
+
 # Presence check for disks. Fires alerts when a disk in REQUIRED_DISKS is
 # not currently attached. Uses a grace period to debounce transient
 # disappearances (Thunderbolt enclosure waking, USB re-enumeration).
@@ -4042,7 +4066,7 @@ _health_problems_detail() {
 # Config:
 #   ALERT_ON_MISSING_DISK    yes|no           master switch
 #   REQUIRED_DISKS           all|list|""      scope (see resolve_required_disks)
-#   MISSING_DISK_SEVERITY    warn|crit
+#   MISSING_DISK_SEVERITY    warn|crit        also of a first baseline not written
 #   MISSING_DISK_GRACE_PERIOD   duration         seconds missing before alerting
 check_disk_presence() {
     if [ "${ALERT_ON_MISSING_DISK:-no}" != "yes" ]; then
@@ -4057,6 +4081,7 @@ check_disk_presence() {
     esac
 
     grace="${MISSING_DISK_GRACE_PERIOD:-300}"
+    check_first_baseline disk "${REQUIRED_DISKS:-}" "$(baseline_disks_file)" baseline_write_disks "$sev" || return 0
     required=$(resolve_required_disks)
     if [ -z "$required" ]; then
         log_debug "Disk presence check skipped: REQUIRED_DISKS resolves to empty"
@@ -4226,7 +4251,7 @@ check_optional_disk_sets() {
 # Config:
 #   ALERT_ON_MISSING_SET     yes|no           master switch
 #   REQUIRED_SETS            all|list|""      scope (see resolve_required_sets)
-#   MISSING_SET_SEVERITY     warn|crit
+#   MISSING_SET_SEVERITY     warn|crit        also of a first baseline not written
 #   MISSING_SET_GRACE_PERIOD    duration         seconds missing before alerting
 check_set_presence() {
     if [ "${ALERT_ON_MISSING_SET:-no}" != "yes" ]; then
@@ -4241,6 +4266,7 @@ check_set_presence() {
     esac
 
     grace="${MISSING_SET_GRACE_PERIOD:-300}"
+    check_first_baseline set "${REQUIRED_SETS:-}" "$(baseline_sets_file)" baseline_write_sets "$sev" || return 0
     required=$(resolve_required_sets)
     if [ -z "$required" ]; then
         log_debug "Set presence check skipped: REQUIRED_SETS resolves to empty"
@@ -5334,7 +5360,8 @@ REQUIRED_SETS="all"
 # check entirely without losing the REQUIRED_SETS value.
 ALERT_ON_MISSING_SET=yes
 
-# Severity of a missing-set alert:
+# Severity of a missing-set alert, and of the alert that "all" has no
+# baseline yet because it cannot be written:
 #   warn -> log + email (rate-limited), NO audible alarm
 #   crit -> log + email + audible alarm (rate-limited)
 MISSING_SET_SEVERITY=crit
@@ -5387,7 +5414,8 @@ REQUIRED_DISKS="all"
 # Master switch for REQUIRED_DISKS.
 ALERT_ON_MISSING_DISK=yes
 
-# Severity of a missing-disk alert: warn|crit
+# Severity of a missing-disk alert, and of the alert that "all" has no
+# baseline yet because it cannot be written: warn|crit
 MISSING_DISK_SEVERITY=crit
 
 # Debounce: how long a disk must be missing before alerting.
@@ -11516,6 +11544,42 @@ t_auto_baseline_keeps_missing_sets() {
     _t_check "no baseline yet: written from what exists [$(_ts_names)]" [ "$(_ts_names)" = "mirror_1 mirror_3" ]
 }
 
+# While the first baseline could not be written, REQUIRED_*=all resolved to
+# nothing: the pass ended rc 0, and a disk that failed then was never reported.
+t_health_reports_an_unwritten_first_baseline() {
+    echo " >>> no baseline yet and none can be written: health reports it until one is"
+    rm -rf "$_T/dq_state"; mkdir -p "$_T/dq_tmp" "$_T/dq_state"
+    printf '%s\n' "STATE_DIR=\"$_T/dq_state\"" "LOG_FILE=\"$_T/dq_state/log\"" \
+        'EMAIL_TO="nobody@example.com"' 'ALARM_ENABLED=yes' 'SMART_CHECK_ENABLED=no' 'DEFAULT_AUTO_REBUILD=""' \
+        'SELFTEST_SHORT_SCHEDULE=never' 'SELFTEST_LONG_SCHEDULE=never' \
+        'MONITOR_SETS=all' 'MONITOR_DISKS=auto' 'REQUIRED_SETS=all' 'REQUIRED_DISKS=all' \
+        'ALERT_ON_MISSING_SET=yes' 'ALERT_ON_MISSING_DISK=yes' \
+        'DISK_ID_MATCH="ONE-OF(S,W),P"' 'PROBE_VOLUMES=""' 'OPTIONAL_DISK_SETS=""' > "$_T/dq.conf"
+    _tf_open() { grep -c '|The first .* baseline cannot be written' "$_T/dq_state/state.db"; }
+
+    _tq_pass noid9; _tq_rc=$?
+    _t_check "disk9 without an identifier: a problem names disk9 and why [rc $_tq_rc]" \
+        sh -c '[ "$1" -eq 2 ] && grep -q "NEW crit: The first disk baseline cannot be written.*Cannot baseline disk disk9 .*no stable on-disk identifier is readable" "$2"' _ "$_tq_rc" "$_T/dq_out"
+    _t_check "  by mail" grep -q "would email.*first disk baseline cannot be written.*disk9" "$_T/dq_out"
+    _t_check "  and by alarm" grep -q "would play alarm" "$_T/dq_out"
+    _t_check "  the sets, listed, have their baseline and no problem [$(_tf_open) open]" \
+        sh -c '[ -f "$1/baseline-sets" ] && [ "$2" -eq 1 ]' _ "$_T/dq_state" "$(_tf_open)"
+    _tq_pass noid9; _tq_rc=$?
+    _t_check "the next pass: the same problem, still open, not a new one [rc $_tq_rc, $(_tf_open) open]" \
+        sh -c '[ "$1" -eq 2 ] && [ "$2" -eq 1 ] && ! grep -q "NEW \|RESOLVED" "$3"' _ "$_tq_rc" "$(_tf_open)" "$_T/dq_out"
+    _tq_pass normal; _tq_rc=$?
+    _t_check "disk9 identified: the baseline is written, the problem resolves [rc $_tq_rc]" \
+        sh -c '[ "$1" -eq 0 ] && grep -q "SERIAL9 " "$2/baseline-disks" && grep -q "RESOLVED: The first disk baseline" "$3"' _ "$_tq_rc" "$_T/dq_state" "$_T/dq_out"
+
+    rm -f "$_T/dq_state/baseline-sets"
+    _tq_pass nosets; _tq_rc=$?
+    _t_check "diskutil cannot list the sets: a problem says so [rc $_tq_rc]" \
+        sh -c '[ "$1" -eq 2 ] && grep -q "NEW crit: The first set baseline cannot be written.*: diskutil cannot list the RAID sets$" "$2"' _ "$_tq_rc" "$_T/dq_out"
+    _tq_pass normal; _tq_rc=$?
+    _t_check "  listed again: written and resolved [rc $_tq_rc]" \
+        sh -c '[ "$1" -eq 0 ] && grep -q "^mirror_1$" "$2/baseline-sets" && grep -q "RESOLVED: The first set baseline" "$3"' _ "$_tq_rc" "$_T/dq_state" "$_T/dq_out"
+}
+
 # A baseline was written straight into its live file: a disk without a readable
 # identifier ended the write there, and the disks listed after it were expected
 # no more.
@@ -12030,7 +12094,8 @@ _run_list() {
                  t_config_offer_names_only_searched_paths t_default_sender_is_sendmail \
                  t_optsets_prompt_tab t_diskid_cache_hygiene t_health_asks_diskutil_once \
                  t_health_baselined_disk_is_not_new t_auto_baseline_keeps_missing_disks \
-                 t_auto_baseline_keeps_missing_sets t_baseline_update_unfinished_keeps_the_old \
+                 t_auto_baseline_keeps_missing_sets t_health_reports_an_unwritten_first_baseline \
+                 t_baseline_update_unfinished_keeps_the_old \
                  t_volume_wedge_caught_live t_volume_wedge_alert_grace \
                  t_selftest_started_once_per_window t_selftest_empty_schedule_is_never \
                  t_smartctl_probe_skips_a_disk_without_serial \

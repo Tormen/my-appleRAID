@@ -694,6 +694,12 @@ when investigating an alert or comparing pre/post a hardware change).
 update that meets a disk without a readable identifier, or a `diskutil`
 that cannot list the sets, fails and leaves the old file as it was.
 
+With `REQUIRED_DISKS=all` or `REQUIRED_SETS=all` and no baseline yet,
+`health` writes the first one. While it cannot, it reports a problem that
+names the reason, of `MISSING_DISK_SEVERITY` / `MISSING_SET_SEVERITY`: until
+the baseline exists, no missing disk or set is noticed. Every pass tries
+again, and the problem resolves once the baseline is written.
+
 A missing disk or set stays in the baseline, and is reported, until
 `baseline --update` takes what is attached as the new baseline. The
 automatic updates (`AUTO_BASELINE_FOR_*`) change one entry each -- the
