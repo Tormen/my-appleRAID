@@ -4465,7 +4465,8 @@ probe_volume_list() {
 # `wait` would block on a process stuck in the kernel, and `ps` may be
 # refused (a sandbox). Sets _bg_pid.
 _bg_run() {
-    _bg_out=$1; shift
+    local _bg_out="$1"  # A shell command can launch its own background jobs.
+    shift
     ( "$@" > "$_bg_out" 2>&1; echo "$?" > "$_bg_out.rc" ) &
     _bg_pid=$!
 }
@@ -11283,6 +11284,30 @@ t_health_baselined_disk_is_not_new() {
         [ "$(_tb_said "already in baseline"):$(_tb_said new)" = "8:1" ]
 }
 
+# The Dec 29 wedge capture had eight successful raw reads, then
+# reported that the collector itself did not answer.
+t_wedge_raw_reads_finish() {
+    echo " >>> The raw-read collector records its exit status after all eight reads"
+    (
+        STATE_DIR="$_T"
+        PROBE_TIMEOUT=1
+        # shellcheck disable=SC2329  # called by the raw-read collector
+        diskutil() {
+            for _test_disk in 4 6 8 9 10 13 16 17; do
+                printf '/dev/disk%s (external, physical):\n' "$_test_disk"
+            done
+        }
+        # shellcheck disable=SC2329  # called by each background disk reader
+        dd() { echo "4194304 bytes transferred in 0.1 secs"; }
+        _run_bounded 3 "$_T/rawread.txt" _wedge_raw_reads
+    )
+    _test_reads=$(awk -F: '$2 ~ /^ \[rc 0\] / { print $1 }' "$_T/rawread.txt" | paste -sd ' ' -)
+    _t_check "all eight reads succeeded [$_test_reads]" \
+        [ "$_test_reads" = 'disk4 disk6 disk8 disk9 disk10 disk13 disk16 disk17' ]
+    _test_status=$(tail -n 1 "$_T/rawread.txt")
+    _t_check "collector reports that it finished [$_test_status]" [ "$_test_status" = '[rc 0]' ]
+}
+
 # The real case: ada, 2026-12-09 ~18:35-22:10, `ls` of /Volumes/2, backup,
 # mirror_1a, mirror_1b and stuff never returned (gtimeout 5: rc 124 each),
 # while diskutil answered and health saw nothing wrong.
@@ -11633,7 +11658,7 @@ _run_list() {
                  t_selftest_started_once_per_window t_selftest_empty_schedule_is_never \
                  t_smartctl_probe_skips_a_disk_without_serial \
                  t_version_counts_from_the_release t_version_stamp_is_in_every_clone \
-                 t_run_tests_house_form; do
+                 t_run_tests_house_form t_wedge_raw_reads_finish; do
         printf '%s\t%s\n' "$_rl_t" "$_rl_t"
     done
     printf '%s\t%s\n' \
