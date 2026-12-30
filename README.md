@@ -707,9 +707,14 @@ disk or set that is new, or the set just created, renamed or destroyed --
 and leave every other line. A member of `OPTIONAL_DISK_SETS` is never
 added.
 
-The interactive optsets manager prompts before launching when
-`baseline --update` is run with no scope flags; it auto-skips when
-stdin is not a TTY (daemon path).
+With no scope flags, `baseline --update` offers the optional disk-set
+manager after refreshing the baselines. Return opens it, `w` saves a note
+and asks again, and `n`, `s` or `b` skips it. The prompt shows the saved
+note's path. The offer is skipped without a terminal.
+
+This prompt uses my-term's shell library. For a standalone checkout, set
+`MY_APPLERAID_TERM_SH` to a trusted copy of `my-term.sh` if it isn't
+installed with my-appleRAID.
 
 ### Sidecar: `health.problems.txt` + banners in `status`/`disks`
 

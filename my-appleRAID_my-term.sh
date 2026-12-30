@@ -1,0 +1,1 @@
+../../py/my-term/my-term.sh

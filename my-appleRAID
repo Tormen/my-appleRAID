@@ -195,6 +195,28 @@ show() {
     printf '%s$ %s%s\n' "${C_DIM}" "$*" "${C_RESET}"
 }
 
+# Ask for one key through the shared terminal library. Only prompt paths load it.
+ask_key() {
+    local tool_path tool_dir library
+    tool_path=$(_self_path) || return 2
+    tool_dir=${tool_path%/*}
+    if [ -n "${MY_APPLERAID_TERM_SH:-}" ]; then
+        library=$MY_APPLERAID_TERM_SH
+    else
+        library=$tool_dir/my-appleRAID_my-term.sh
+        if [ ! -r "$library" ]; then
+            library=$tool_dir/../lib/my-appleRAID_my-term.sh
+        fi
+    fi
+    if [ ! -r "$library" ]; then
+        errmsg "Cannot read my-term.sh at '$library'. Set MY_APPLERAID_TERM_SH to its path."
+        return 2
+    fi
+    # shellcheck disable=SC1090  # library path resolved above
+    . "$library" || return "$?"
+    term_key "$@"
+}
+
 # Ask yes/no (default NO). Returns 0 on yes, 1 on no.
 confirm() {
     prompt="$1"
@@ -5901,9 +5923,9 @@ workflows.
 Modes:
   (no args)        Show the current recorded baseline (read-only).
   --update         Refresh baseline from currently-attached state.
-                   Without scope flags: updates sets AND disks AND runs
-                   the interactive OPTIONAL_DISK_SETS manager (skipped
-                   automatically when stdin is not a terminal).
+                   Without scope flags: updates sets and disks, then
+                   offers the interactive OPTIONAL_DISK_SETS manager
+                   at a terminal.
     --sets           restrict --update to the RAID set baseline.
     --disks          restrict --update to the disk baseline.
                      This also rewrites baseline.raw (forensic snapshot).
@@ -6301,28 +6323,24 @@ Use 'baseline --update --sets' (etc.) to refresh, or 'baseline' alone to show."
         info "Forensic snapshot refreshed: $(_baseline_raw_file)"
     fi
 
-    # End of --update --sets/--disks path. If --update was given without
-    # any scope flags (do_optsets=1 alongside), launch the interactive
-    # OPTIONAL_DISK_SETS manager too, with an "(s)kip" prompt so non-tty
-    # contexts (daemon, scripted) don't hang.
-    if [ "${do_update:-0}" = "1" ] && [ "${do_optsets:-0}" = "1" ]; then
-        if [ "$do_sets" = "1" ] || [ "$do_disks" = "1" ]; then
-            # Came via the "no scope = all three" path. Offer to skip.
-            echo
-            if [ -t 0 ] && [ -t 1 ]; then
-                printf '%s' "Now run the interactive OPTIONAL_DISK_SETS manager? [Y/n/s(kip)]: "
-                read -r _ans
-                case "$_ans" in
-                    n|N|s|S|skip|SKIP)
-                        info "Skipped --optsets step."
-                        ;;
-                    *)
-                        cmd_baseline_optsets
-                        ;;
+    # An unscoped update also offers the optional disk-set manager.
+    if [ "$do_optsets" = 1 ]; then
+        echo
+        if [ -t 0 ] && [ -t 1 ]; then
+            local optsets_action prompt_status
+            if optsets_action=$(ask_key 'y|n|s|return=yes' \
+                "Run the interactive OPTIONAL_DISK_SETS manager?"); then
+                case "$optsets_action" in
+                    y|return) cmd_baseline_optsets ;;
+                    *) info "Skipped --optsets step." ;;
                 esac
             else
-                info "Skipping --optsets step (non-interactive; stdin is not a terminal)."
+                prompt_status=$?
+                [ "$prompt_status" -ne 130 ] || return 130
+                info "Skipped --optsets step (prompt exited [$prompt_status])."
             fi
+        else
+            info "Skipping --optsets step (non-interactive; stdin is not a terminal)."
         fi
     fi
 
@@ -11011,13 +11029,14 @@ t_optsets_prompt_tab() {
 import fcntl
 import os
 import pty
+from pathlib import Path
 import select
 import signal
 import sys
 import termios
 import time
 
-lib = sys.argv[1]
+lib, tool = sys.argv[1:]
 
 def spawn_prompt(candidates, script_tail=None):
     master, slave = pty.openpty()
@@ -11040,7 +11059,7 @@ def spawn_prompt(candidates, script_tail=None):
             '_optsets_prompt_completing "Pick:" "$@"; '
             'printf "\\n__ANS=%s__\\n" "$_ANS"'
         ) if script_tail is None else script_tail
-        os.execvp("/bin/dash", ["/bin/dash", "-c", body, "_", lib, *candidates])
+        os.execvp("/bin/dash", ["/bin/dash", "-c", body, tool, lib, *candidates])
         os._exit(127)
     os.close(slave)
     return pid, master, before
@@ -11176,9 +11195,56 @@ os.write(m, b"\x03")
 rc, tail, after = finish(pid, m)
 check("Ctrl-C exits 130", rc == 130, repr((rc, tail)))
 check("Ctrl-C restores tty", (after & (termios.ICANON | termios.ECHO)) == (before & (termios.ICANON | termios.ECHO)))
+
+# Exercise the real baseline --update launch prompt without touching disks.
+sandbox = Path(lib).parent
+editor = sandbox / "note-editor"
+editor.write_text('#!/bin/dash\nprintf "Review disk sets before proceeding\\n" >> "$1"\n')
+editor.chmod(0o700)
+notes = sandbox / "notes"
+os.environ["MY_TERM_EDITOR"] = str(editor)
+os.environ["MY_TERM_NOTES"] = str(notes)
+os.environ["STATE_DIR"] = str(sandbox / "state")
+body = r"""
+. "$1"
+cfg_load() { LOG_FILE=; LOG_LEVEL=info; }
+state_init() { :; }
+_diskid_cache_init() { :; }
+_diskid_cache_clear() { :; }
+baseline_write_sets() { :; }
+baseline_write_disks() { :; }
+_baseline_write_raw() { :; }
+cmd_baseline_optsets() { printf 'MANAGER OPENED\n'; }
+cmd_baseline --update
+"""
+
+prompt_end = b"[b]ack:"
+pid, m, _ = spawn_prompt([], body)
+first = read_until(m, prompt_end, timeout=2.0)
+if prompt_end not in first:
+    os.write(m, b"n\r")
+    finish(pid, m)
+check("baseline --update offers write and back", b"[w]rite" in first and prompt_end in first, repr(first))
+os.write(m, b"w")
+second = read_until(m, prompt_end)
+if prompt_end not in second:
+    os.write(m, b"\x03")
+    finish(pid, m)
+check("w writes and asks again", b"note saved:" in second and prompt_end in second, repr(second))
+os.write(m, b"b")
+rc, tail, _ = finish(pid, m)
+check("b skips the manager", rc == 0 and b"Skipped --optsets step" in tail and b"MANAGER OPENED" not in tail, repr((rc, tail)))
+for note in ("note.txt", "back.txt"):
+    check(f"{note} records the editor text", (notes / note).read_text() == "Review disk sets before proceeding\n")
+
+pid, m, _ = spawn_prompt([], body)
+read_until(m, prompt_end)
+os.write(m, b"\r")
+rc, tail, _ = finish(pid, m)
+check("Return still opens the manager", rc == 0 and b"MANAGER OPENED" in tail, repr((rc, tail)))
 PY_EOF
-    if python3 "$_T/pty_tab.py" "$_T/optsets_lib.sh" > "$_T/pty_out" 2> "$_T/pty_err"; then
-        _t_ok "pty Tab completion: LCP, single-Tab beep, Tab-Tab list + 20-cap + redraw, numbered pick, Ctrl-C tty restore"
+    if python3 "$_T/pty_tab.py" "$_T/optsets_lib.sh" "$_T_SELF" > "$_T/pty_out" 2> "$_T/pty_err"; then
+        _t_ok "pty Tab completion: LCP, single-Tab beep, Tab-Tab list + 20-cap + redraw, numbered pick, Ctrl-C tty restore, baseline launch write/back and Return"
     else
         _t_fail "pty Tab completion failed [rc $?]"
         sed 's/^/        /' "$_T/pty_err"
