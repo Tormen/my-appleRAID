@@ -712,7 +712,12 @@ manager after refreshing the baselines. Return opens it, `w` saves a note
 and asks again, and `n`, `s` or `b` skips it. The prompt shows the saved
 note's path. The offer is skipped without a terminal.
 
-This prompt uses my-term's shell library. For a standalone checkout, set
+The manager takes its action shortcuts followed by Return. For example,
+enter `c` to create a group, then use Tab to complete an existing set name.
+In text prompts, Ctrl+W saves a note and resumes editing. Esc backs out.
+Confirmations require a terminal and a yes answer submitted with Return.
+
+The shared prompts use my-term's shell library. For a standalone checkout, set
 `MY_APPLERAID_TERM_SH` to a trusted copy of `my-term.sh` if it isn't
 installed with my-appleRAID.
 

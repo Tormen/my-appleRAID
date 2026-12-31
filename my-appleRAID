@@ -195,8 +195,8 @@ show() {
     printf '%s$ %s%s\n' "${C_DIM}" "$*" "${C_RESET}"
 }
 
-# Ask for one key through the shared terminal library. Only prompt paths load it.
-ask_key() {
+# Run a shared terminal prompt, loading the library only on prompt paths.
+ask_terminal() {
     local tool_path tool_dir library
     tool_path=$(_self_path) || return 2
     tool_dir=${tool_path%/*}
@@ -214,21 +214,33 @@ ask_key() {
     fi
     # shellcheck disable=SC1090  # library path resolved above
     . "$library" || return "$?"
-    term_key "$@"
+    "$@"
 }
 
-# Ask yes/no (default NO). Returns 0 on yes, 1 on no.
+# Set PROMPT_LINE to the submitted line. Escape returns 3 and Ctrl-C ends the run.
+ask_line() {
+    local note_directory prompt_status=0
+    PROMPT_LINE=
+    note_directory=${MY_TERM_NOTES:-}
+    if [ -z "$note_directory" ]; then
+        note_directory=$(mktemp -d "${TMPDIR:-/tmp}/my-appleRAID-note.XXXXXX") || return 2
+    fi
+    PROMPT_LINE=$(ask_terminal term_line --notes "$note_directory" "$@") || prompt_status=$?
+    if [ -z "${MY_TERM_NOTES:-}" ]; then
+        rmdir "$note_directory" 2>/dev/null || :
+    fi
+    [ "$prompt_status" -ne 130 ] || exit 130
+    [ "$prompt_status" -eq 0 ] || return "$prompt_status"
+    PROMPT_LINE=$(printf '%s' "$PROMPT_LINE" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+}
+
+# Require an explicit yes submitted with Return before proceeding.
 confirm() {
-    prompt="$1"
-    printf '%s%s%s (yes/no) ' "${C_YELLOW}" "$prompt" "${C_RESET}"
-    read -r answer || return 1
-    [ "$answer" = "yes" ] || [ "$answer" = "y" ] || [ "$answer" = "YES" ]
-}
-
-# Press-enter-to-continue gate.
-pause() {
-    printf '%sPress Enter to continue...%s ' "${C_DIM}" "${C_RESET}"
-    read -r _dummy || true
+    ask_line "$1 (yes/no): " || return "$?"
+    case "$PROMPT_LINE" in
+        yes|y|YES) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 die() {
@@ -1099,12 +1111,12 @@ pick_raid_set() {
     cmd_list
     echo
     if [ -n "$_suggested_uuid" ]; then
-        printf "Enter RAID set name or UUID [Enter for '%s' (the only %s set)]: " \
-            "${_suggested_name:-$_suggested_uuid}" "$_suggested_state"
+        ask_line "Enter RAID set name or UUID [Return for '${_suggested_name:-$_suggested_uuid}' (the only $_suggested_state set)]: " \
+            || die "No selection made."
     else
-        printf 'Enter RAID set name or UUID: '
+        ask_line "Enter RAID set name or UUID: " || die "No selection made."
     fi
-    read -r choice
+    choice=$PROMPT_LINE
     if [ -z "$choice" ]; then
         if [ -n "$_suggested_uuid" ]; then
             SELECTED_UUID="$_suggested_uuid"
@@ -6328,7 +6340,7 @@ Use 'baseline --update --sets' (etc.) to refresh, or 'baseline' alone to show."
         echo
         if [ -t 0 ] && [ -t 1 ]; then
             local optsets_action prompt_status
-            if optsets_action=$(ask_key 'y|n|s|return=yes' \
+            if optsets_action=$(ask_terminal term_key 'y|n|s|return=yes' \
                 "Run the interactive OPTIONAL_DISK_SETS manager?"); then
                 case "$optsets_action" in
                     y|return) cmd_baseline_optsets ;;
@@ -6817,13 +6829,8 @@ cmd_baseline_optsets() {
         || die "mktemp failed in $STATE_DIR"
     _cache=$(mktemp "$STATE_DIR/.optsets-cache.XXXXXX") \
         || { rm -f "$_wf"; die "mktemp failed in $STATE_DIR"; }
-    # On normal EXIT just clean up. On INT/TERM clean up AND exit:
-    # otherwise the trap deletes the work files but control returns to
-    # the menu loop, which then tries to awk a vanished file. Common
-    # path: user Ctrl+C-s out of an interactive child (bash readline,
-    # confirm, etc.) - the SIGINT hits both the child and us.
-    trap '_optsets_keys_raw off; _diskid_cache_clear; rm -f "$_wf" "$_cache"' EXIT
-    trap '_optsets_keys_raw off; _diskid_cache_clear; rm -f "$_wf" "$_cache"; trap - EXIT; exit 130' INT TERM
+    trap '_diskid_cache_clear; rm -f "$_wf" "$_cache"' EXIT
+    trap 'exit 130' INT TERM
 
     # Seed the work file from the current OPTIONAL_DISK_SETS value.
     optional_sets_iter > "$_wf" 2>/dev/null || true
@@ -6850,12 +6857,11 @@ cmd_baseline_optsets() {
         printf '  R) rebuild disk cache (re-scan after a hardware change)\n'
         printf '  s) save and exit (writes to %s)\n' "${LOADED_CONFIG:-<none>}"
         printf '  q) quit without saving\n'
-        printf '%sChoose [c/r/d/a/x/R/s/q]:%s ' "${C_YELLOW}" "${C_RESET}"
-        if ! read -r _act; then
-            echo; warn "EOF on input; quitting without saving."
-            return 1
-        fi
-        case "$_act" in
+        ask_line "Choose [c/r/d/a/x/R/s/q]: " || case $? in
+            3) PROMPT_LINE=q ;;
+            *) warn "Quitting without saving."; return 1 ;;
+        esac
+        case "$PROMPT_LINE" in
             c|C) _optsets_action_create "$_wf" "$_cache" ;;
             r)   _optsets_action_rename "$_wf" ;;
             d|D) _optsets_action_delete "$_wf" ;;
@@ -6889,189 +6895,36 @@ cmd_baseline_optsets() {
                     return 0
                 fi
                 ;;
-            *) warn "Unknown action: '$_act'" ;;
+            *) warn "Unknown action: '$PROMPT_LINE'" ;;
         esac
     done
 }
 
+# Set _ANS to the submitted value, or empty on cancellation.
 _optsets_prompt() {
-    # $1=prompt label, sets _ANS to trimmed input (may be empty).
-    printf '%s%s%s ' "${C_YELLOW}" "$1" "${C_RESET}"
-    if ! read -r _ANS; then _ANS=""; return 1; fi
-    _ANS=$(printf '%s' "$_ANS" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    _ANS=
+    ask_line "$@" || return "$?"
+    _ANS=$PROMPT_LINE
 }
 
-_K_NL='
-'
-_K_CR=$(printf '\r')
-_K_TAB=$(printf '\t')
-_K_ESC=$(printf '\033')
-_K_DEL=$(printf '\177')
-_K_BS=$(printf '\b')
-_K_EOT=$(printf '\004')
-_K_WAS=""
-
-# Put stdin into unbuffered, unechoed single-key mode (no-op when not a TTY).
-_optsets_keys_raw() {
-    [ -t 0 ] || return 0
-    if [ "${1:-}" = "on" ]; then
-        _K_WAS=$(stty -g) && stty -icanon -echo min 1
-    elif [ -n "${_K_WAS:-}" ]; then
-        stty "$_K_WAS"
-        _K_WAS=""
-    fi
-}
-
-# Read one key from stdin into _KEY: enter, tab, space, bs, up, down, other,
-# or the character itself. Returns 1 on EOF or Ctrl-D.
-_optsets_key_read() {
-    _kb=$(dd bs=1 count=1 2>/dev/null; echo .)
-    _kb=${_kb%.}   # trailing dot keeps a trailing newline that $(...) strips
-    case $_kb in
-        ""|"$_K_EOT")        _KEY=""; return 1 ;;
-        "$_K_NL"|"$_K_CR")   _KEY=enter ;;
-        "$_K_TAB")           _KEY=tab ;;
-        " ")                 _KEY=space ;;
-        "$_K_DEL"|"$_K_BS")  _KEY=bs ;;
-        "$_K_ESC")
-            case $(dd bs=1 count=2 2>/dev/null) in
-                "[A") _KEY=up ;;
-                "[B") _KEY=down ;;
-                *)    _KEY=other ;;
-            esac ;;
-        *)                   _KEY=$_kb ;;
-    esac
-}
-
-# Read a line into _ANS with shell-like Tab completion over $2... candidates:
-# one Tab extends to the longest common prefix of matching candidates; a
-# single Tab with nothing to add beeps; a second consecutive Tab with nothing
-# more to extend lists up to 20 matches ("... N more") and redraws the line.
-# Returns 1 on EOF or Ctrl-D.
-_optsets_line_edit() {
-    _le_prompt="$1"; shift
-    _le_pstr=$(printf '%s%s%s ' "${C_YELLOW}" "$_le_prompt" "${C_RESET}")
-    _ANS=""
-    _le_tabs=0
-    printf '%s' "$_le_pstr"
-    _optsets_keys_raw on
-    while _optsets_key_read || { _optsets_keys_raw off; printf '\n'; _ANS=""; return 1; }; do
-        case $_KEY in
-            enter) break ;;
-            bs)
-                if [ -n "$_ANS" ]; then
-                    _ANS=${_ANS%?}
-                    printf '\b \b'
-                fi
-                _le_tabs=0
-                ;;
-            tab)
-                _le_n=0
-                _le_cm=""
-                if [ "$#" -gt 0 ]; then
-                    # shellcheck disable=SC2016  # single-quoted awk program
-                    _le_res=$(printf '%s\n' "$@" | _OPTSETS_P="$_ANS" awk '
-                        BEGIN { p = ENVIRON["_OPTSETS_P"]; lp = length(p); n = 0 }
-                        length($0) > 0 && substr($0, 1, lp) == p { m[++n] = $0 }
-                        END {
-                            if (n == 0) { print "0:"; exit }
-                            c = m[1]
-                            for (i = 2; i <= n; i++) {
-                                while (length(c) > lp && substr(m[i], 1, length(c)) != c)
-                                    c = substr(c, 1, length(c) - 1)
-                            }
-                            printf "%d:%s\n", n, c
-                        }') || _le_res="0:"
-                    _le_n=${_le_res%%:*}
-                    _le_cm=${_le_res#*:}
-                fi
-                if [ "$_le_n" -gt 0 ] && [ "${#_le_cm}" -gt "${#_ANS}" ]; then
-                    printf '%s' "${_le_cm#"$_ANS"}"
-                    _ANS=$_le_cm
-                    _le_tabs=0
-                elif [ "$_le_n" -gt 1 ] && [ "$_le_tabs" -ge 1 ]; then
-                    printf '\n'
-                    # shellcheck disable=SC2016  # single-quoted awk program
-                    printf '%s\n' "$@" | _OPTSETS_P="$_ANS" awk '
-                        BEGIN { p = ENVIRON["_OPTSETS_P"]; lp = length(p); n = 0 }
-                        length($0) > 0 && substr($0, 1, lp) == p {
-                            n++
-                            if (n <= 20) printf "  %s\n", $0
-                        }
-                        END { if (n > 20) printf "  ... %d more\n", n - 20 }'
-                    printf '%s%s' "$_le_pstr" "$_ANS"
-                    _le_tabs=0
-                else
-                    printf '\a'
-                    if [ "$_le_n" -gt 1 ]; then
-                        _le_tabs=$((_le_tabs + 1))
-                    else
-                        _le_tabs=0
-                    fi
-                fi
-                ;;
-            space)
-                _ANS="$_ANS "
-                printf ' '
-                _le_tabs=0
-                ;;
-            up|down|other)
-                _le_tabs=0
-                ;;
-            *)
-                _ANS="$_ANS$_KEY"
-                printf '%s' "$_KEY"
-                _le_tabs=0
-                ;;
-        esac
-    done
-    _optsets_keys_raw off
-    printf '\n'
-    return 0
-}
-
-# Prompt with a numbered candidate list AND shell-like Tab completion:
-# $1 = prompt; $2... = candidate strings.
-# Sets _ANS to the resolved value (or blank if nothing entered):
-# - a numeric input picks the corresponding candidate
-# - Tab completes over existing candidates (Tab-Tab lists them)
-# - any other input is returned verbatim (intended for "new" names)
+# Resolve a numbered choice or complete a name from a newline-separated list.
 _optsets_prompt_completing() {
-    _prompt="$1"; shift
-    if [ "$#" -gt 0 ]; then
+    local question="$1" choices="$2" resolved
+    if [ -n "$choices" ]; then
         info "Existing names (pick by number, or type a name -- Tab completes):"
-        _i=0
-        for _c in "$@"; do
-            [ -n "$_c" ] || continue
-            _i=$((_i + 1))
-            printf '  %2d) %s\n' "$_i" "$_c"
-        done
+        printf '%s\n' "$choices" | awk 'NF { printf "  %2d) %s\n", ++n, $0 }'
     fi
-    if ! _optsets_line_edit "$_prompt" "$@"; then
-        _ANS=""
-        return 1
-    fi
-    _ANS=$(printf '%s' "$_ANS" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    _optsets_prompt --choices "$choices" "$question " || return "$?"
     case "$_ANS" in
-        '') return 0 ;;
         [0-9]*)
-            # Numeric input - resolve to the Nth candidate.
-            _idx="$_ANS"
-            _i=0
-            _resolved=""
-            for _c in "$@"; do
-                [ -n "$_c" ] || continue
-                _i=$((_i + 1))
-                if [ "$_i" = "$_idx" ]; then
-                    _resolved="$_c"
-                    break
-                fi
-            done
-            if [ -n "$_resolved" ]; then
-                _ANS="$_resolved"
+            resolved=$(printf '%s\n' "$choices" | awk -v choice="$_ANS" '
+                NF { n++; if (("" n) == ("" choice)) { print; exit } }
+            ')
+            if [ -n "$resolved" ]; then
+                _ANS=$resolved
                 info "  -> $_ANS"
             else
-                warn "No candidate at number $_idx; using literal '$_ANS' as a new name."
+                warn "No candidate at number $_ANS; using literal '$_ANS' as a new name."
             fi
             ;;
     esac
@@ -7144,10 +6997,7 @@ _optsets_action_create() {
 
     # Show existing sets+groups so the user has a clear visual reference
     # for what already exists (helps avoid typos and duplicate set
-    # names). Two-step prompt: SET first (with TAB-completion of
-    # existing set names), then GROUP (with TAB-completion of existing
-    # group names within that set, shown for awareness — duplicates
-    # are rejected by validation below).
+    # names). Tab completes the set name before we ask for a new group.
     _existing_sets=$(awk -F'|' 'NF>=3 && !seen[$1]++ {print $1}' "$_wf")
     if [ -n "$_existing_sets" ]; then
         info "Existing sets:"
@@ -7163,12 +7013,11 @@ _optsets_action_create() {
     # 1. Set name. With a numbered list of existing sets so the user
     # can reuse one by number (avoids typos / accidental duplicates).
     if [ -n "$_existing_sets" ]; then
-        # shellcheck disable=SC2046  # word-splitting intended
         _optsets_prompt_completing \
             "Set name (number to reuse existing, or type a new name):" \
-            $(echo "$_existing_sets")
+            "$_existing_sets" || return "$?"
     else
-        _optsets_prompt "Set name (e.g. OffsiteRotation):"
+        _optsets_prompt "Set name (e.g. OffsiteRotation):" || return "$?"
     fi
     [ -n "$_ANS" ] || { warn "Empty set name; aborted."; return; }
     _setn="$_ANS"
@@ -7189,7 +7038,7 @@ _optsets_action_create() {
     fi
     _grpn=""
     while [ -z "$_grpn" ]; do
-        _optsets_prompt "New group name in '$_setn' (must be fresh, e.g. Pair1; blank to cancel):"
+        _optsets_prompt "New group name in '$_setn' (must be fresh, e.g. Pair1; blank to cancel):" || return "$?"
         if [ -z "$_ANS" ]; then
             warn "Empty group name; aborted."
             return
@@ -7223,7 +7072,7 @@ _optsets_assign_disks() {
         warn "Disk cache is empty (no candidates). Use 'R' to rebuild."
         return
     fi
-    _optsets_prompt "$_prompt"
+    _optsets_prompt "$_prompt" || return "$?"
     if [ -z "$_ANS" ]; then
         info "No disks assigned to '$_setn/$_grpn' yet."
         return
@@ -7382,7 +7231,7 @@ _optsets_action_remove() {
     echo "$_ms" | while IFS= read -r _s; do
         _i=$((_i+1)); printf '  %d) %s\n' "$_i" "$_s"
     done
-    _optsets_prompt "Pick (numbers; comma, semicolon, or whitespace separated):"
+    _optsets_prompt "Pick (numbers; comma, semicolon, or whitespace separated):" || return "$?"
     [ -n "$_ANS" ] || { warn "Nothing entered."; return; }
     _ANS=$(printf '%s' "$_ANS" | tr ',;' '  ')
     for _tok in $_ANS; do
@@ -8413,8 +8262,8 @@ EOF
                 selected_mirror_line="$sr_mirrors"
             elif [ "$n_mirrors" -gt 1 ]; then
                 step "Select which SoftRAID volume to migrate"
-                printf 'Enter volume name or disk (e.g. 2.OLD, disk10, 10): '
-                read -r choice
+                ask_line "Enter volume name or disk (e.g. 2.OLD, disk10, 10): " || die "No selection made."
+                choice=$PROMPT_LINE
                 [ -z "$choice" ] && die "No selection made."
                 selected_mirror_line=$(printf '%s\n' "$sr_mirrors" | awk -F'|' -v v="$choice" '
                     $2 == v || $1 == v || ("disk" $1) == v || ("/dev/disk" $1) == v || ("/dev/" $1) == v {print; exit}
@@ -8477,17 +8326,15 @@ EOF
 
     step "Step 3: Select the two disks"
     if [ -n "$auto_n1" ] && [ -n "$auto_n2" ]; then
-        printf 'Disk NUMBER of first member [%s]: ' "$auto_n1"
-        read -r n1
-        [ -z "$n1" ] && n1="$auto_n1"
-        printf 'Disk NUMBER of second member [%s]: ' "$auto_n2"
-        read -r n2
-        [ -z "$n2" ] && n2="$auto_n2"
+        ask_line "Disk NUMBER of first member [$auto_n1]: " || die "No first disk selected."
+        n1=${PROMPT_LINE:-$auto_n1}
+        ask_line "Disk NUMBER of second member [$auto_n2]: " || die "No second disk selected."
+        n2=${PROMPT_LINE:-$auto_n2}
     else
-        printf 'Enter disk NUMBER of first member (e.g. 2): '
-        read -r n1
-        printf 'Enter disk NUMBER of second member (e.g. 3): '
-        read -r n2
+        ask_line "Enter disk NUMBER of first member (e.g. 2): " || die "No first disk selected."
+        n1=$PROMPT_LINE
+        ask_line "Enter disk NUMBER of second member (e.g. 3): " || die "No second disk selected."
+        n2=$PROMPT_LINE
     fi
     if [ -z "$n1" ] || [ -z "$n2" ]; then
         die "Both disk numbers are required."
@@ -8498,12 +8345,11 @@ EOF
     dev2=$(resolve_disk "$n2") || die "Invalid: $n2"
 
     if [ -n "$selected_vol_name" ] && [ "$selected_vol_name" != "(unnamed)" ]; then
-        printf 'Name for the new AppleRAID mirror [%s]: ' "$selected_vol_name"
-        read -r new_name
-        [ -z "$new_name" ] && new_name="$selected_vol_name"
+        ask_line "Name for the new AppleRAID mirror [$selected_vol_name]: " || die "Name is required."
+        new_name=${PROMPT_LINE:-$selected_vol_name}
     else
-        printf 'Enter a name for the new AppleRAID mirror (e.g. Mirror2): '
-        read -r new_name
+        ask_line "Enter a name for the new AppleRAID mirror (e.g. Mirror2): " || die "Name is required."
+        new_name=$PROMPT_LINE
     fi
     [ -n "$new_name" ] || die "Name is required."
     echo
@@ -10525,7 +10371,7 @@ _t_run() {
         printf 'ALARM_ENABLED=no\n'
         printf '%s\n' "$_tr_extra"
     } > "$_T/conf"
-    env HOME="$_T/home" MY_APPLERAID_CONFIG="$_T/conf" \
+    env HOME="$_T/home" MY_APPLERAID_CONFIG="$_T/conf" MY_TERM_TTY= \
         "$_T_SELF" "$@" > "$_T/out" 2> "$_T/err" < /dev/null
     _t_rc=$?
 }
@@ -11031,12 +10877,30 @@ import os
 import pty
 from pathlib import Path
 import select
+import shlex
+import shutil
+import subprocess
 import signal
 import sys
 import termios
 import time
 
-lib, tool = sys.argv[1:]
+lib, source_tool = sys.argv[1:]
+sandbox = Path(lib).parent
+
+# Match my-rollout's installed layout. No MY_TERM_PY location override.
+tool = sandbox / "bin" / "my-appleRAID"
+shell_library = sandbox / "lib" / "my-appleRAID_my-term.sh"
+python_library = sandbox / "lib" / "my-appleRAID" / "my_term.py"
+tool.parent.mkdir()
+python_library.parent.mkdir(parents=True)
+shutil.copyfile(source_tool, tool)
+shutil.copyfile(Path(source_tool).with_name("my-appleRAID_my-term.sh"), shell_library)
+shutil.copyfile(Path(source_tool).with_name("my_term.py"), python_library)
+for name in ("MY_APPLERAID_TERM_SH", "MY_TERM_PY", "MY_TERM_PYTHON", "MY_TERM_TTY"):
+    os.environ.pop(name, None)
+notes = sandbox / "notes"
+os.environ["MY_TERM_NOTES"] = str(notes)
 
 def spawn_prompt(candidates, script_tail=None):
     master, slave = pty.openpty()
@@ -11054,12 +10918,11 @@ def spawn_prompt(candidates, script_tail=None):
         # Ctrl-C and no trap brings it back; a terminal's program starts with it
         signal.signal(signal.SIGINT, signal.SIG_DFL)
         body = (
-            'trap \'_optsets_keys_raw off; exit 130\' INT TERM; '
             '. "$1"; shift; '
-            '_optsets_prompt_completing "Pick:" "$@"; '
-            'printf "\\n__ANS=%s__\\n" "$_ANS"'
+            '_optsets_prompt_completing "Pick:" "$1"; result=$?; '
+            'printf "\\n__ANS=%s__\\n" "$_ANS"; exit "$result"'
         ) if script_tail is None else script_tail
-        os.execvp("/bin/dash", ["/bin/dash", "-c", body, tool, lib, *candidates])
+        os.execvp("/bin/dash", ["/bin/dash", "-c", body, tool, lib, "\n".join(candidates)])
         os._exit(127)
     os.close(slave)
     return pid, master, before
@@ -11137,8 +11000,8 @@ def check(name, cond, detail=""):
 
 # 1. One Tab extends to LCP ("Offsite"), no list shown
 pid, m, before = spawn_prompt(["OffsiteA", "OffsiteB", "WeeklyArchive"])
-init = read_until(m, b"Pick:\x1b[0m ")
-check("prompt shown", b"Pick:\x1b[0m " in init, repr(init))
+init = read_until(m, b"Pick")
+check("prompt shown", b"Pick" in init, repr(init))
 os.write(m, b"O\t")
 step1 = read_until(m, b"Offsite") + read_idle(m, quiet=0.1, timeout=0.3)
 check("one Tab extends to LCP", b"Offsite" in step1, repr(step1))
@@ -11150,16 +11013,16 @@ check("tty restored after normal exit", (after & (termios.ICANON | termios.ECHO)
 
 # 2. Single Tab with nothing to add only beeps; second consecutive Tab lists matches & redraws
 pid, m, before = spawn_prompt(["OffsiteA", "OffsiteB", "WeeklyArchive"])
-read_until(m, b"Pick:\x1b[0m ")
+read_until(m, b"Pick")
 os.write(m, b"Offsite\t")
 step1 = read_until(m, b"\x07") + read_idle(m, quiet=0.1, timeout=0.3)
 check("single Tab with nothing to add beeps", b"\x07" in step1, repr(step1))
 check("single Tab with nothing to add shows no list", b"  OffsiteA" not in step1 and b"  OffsiteB" not in step1, repr(step1))
 os.write(m, b"\t")
-step2 = read_until(m, b"Pick:\x1b[0m ") + read_idle(m, quiet=0.1, timeout=0.3)
+step2 = read_until(m, b"Pick") + read_idle(m, quiet=0.1, timeout=0.3)
 check("Tab-Tab lists matching choices", b"  OffsiteA" in step2 and b"  OffsiteB" in step2, repr(step2))
 check("Tab-Tab omits non-matching choices", b"WeeklyArchive" not in step2, repr(step2))
-check("Tab-Tab redraws prompt and typed prefix", b"Pick:\x1b[0m " in step2 and step2.rsplit(b"Pick:\x1b[0m ", 1)[1].endswith(b"Offsite"), repr(step2))
+check("Tab-Tab redraws prompt and typed prefix", b"Pick" in step2 and step2.rsplit(b"Pick", 1)[1].find(b"Offsite ") >= 0, repr(step2))
 os.write(m, b"B\r")
 rc, tail, _ = finish(pid, m)
 check("after Tab-Tab, typing B submits OffsiteB", rc == 0 and b"__ANS=OffsiteB__" in tail, repr((rc, tail)))
@@ -11167,28 +11030,29 @@ check("after Tab-Tab, typing B submits OffsiteB", rc == 0 and b"__ANS=OffsiteB__
 # 3. Tab-Tab caps list at 20 + "... N more" and redraws
 many = [f"Set{i:02d}" for i in range(1, 24)]
 pid, m, _ = spawn_prompt(many)
-read_until(m, b"Pick:\x1b[0m ")
+read_until(m, b"Pick")
 os.write(m, b"Set\t\t")
-step = read_until(m, b"Pick:\x1b[0m ") + read_idle(m, quiet=0.15, timeout=0.4)
+step = read_until(m, b"Pick") + read_idle(m, quiet=0.15, timeout=0.4)
 check("cap shows Set01 and Set20", b"  Set01" in step and b"  Set20" in step, repr(step))
 check("cap omits Set21", b"  Set21" not in step, repr(step))
 check("cap shows ... 3 more", b"  ... 3 more" in step, repr(step))
-check("cap redraws prompt + Set", step.rsplit(b"Pick:\x1b[0m ", 1)[1].endswith(b"Set"), repr(step))
+check("cap redraws prompt + Set", step.rsplit(b"Pick", 1)[1].find(b"Set ") >= 0, repr(step))
 os.write(m, b"05\r")
 rc, tail, _ = finish(pid, m)
 check("cap completion submits Set05", rc == 0 and b"__ANS=Set05__" in tail, repr((rc, tail)))
 
 # 4. Numbered choice, free new name, and backspace + Tab all work
-for typed, expected in [(b"2\r", b"__ANS=OffsiteB__"), (b"FreshSet\r", b"__ANS=FreshSet__"), (b"Ox\x7f\tA\r", b"__ANS=OffsiteA__")]:
+for typed, expected in [(b"2\r", b"__ANS=OffsiteB__"), (b"w\r", b"__ANS=w__"), (b"b\r", b"__ANS=b__"),
+                        (b"FreshSet\r", b"__ANS=FreshSet__"), (b"Ox\x7f\tA\r", b"__ANS=OffsiteA__")]:
     pid, m, _ = spawn_prompt(["OffsiteA", "OffsiteB", "WeeklyArchive"])
-    read_until(m, b"Pick:\x1b[0m ")
+    read_until(m, b"Pick")
     os.write(m, typed)
     rc, tail, _ = finish(pid, m)
     check(f"input {typed!r}", rc == 0 and expected in tail, repr((rc, tail)))
 
 # 5. Ctrl-C restores raw terminal mode and exits 130
 pid, m, before = spawn_prompt(["OffsiteA", "OffsiteB"])
-read_until(m, b"Pick:\x1b[0m ")
+read_until(m, b"Pick")
 os.write(m, b"O")
 read_until(m, b"O")
 os.write(m, b"\x03")
@@ -11197,7 +11061,6 @@ check("Ctrl-C exits 130", rc == 130, repr((rc, tail)))
 check("Ctrl-C restores tty", (after & (termios.ICANON | termios.ECHO)) == (before & (termios.ICANON | termios.ECHO)))
 
 # Exercise the real baseline --update launch prompt without touching disks.
-sandbox = Path(lib).parent
 editor = sandbox / "note-editor"
 editor.write_text('#!/bin/dash\nprintf "Review disk sets before proceeding\\n" >> "$1"\n')
 editor.chmod(0o700)
@@ -11242,11 +11105,54 @@ read_until(m, prompt_end)
 os.write(m, b"\r")
 rc, tail, _ = finish(pid, m)
 check("Return still opens the manager", rc == 0 and b"MANAGER OPENED" in tail, repr((rc, tail)))
+
+# Exercise feedback in the original Tab-completing name picker.
+os.unlink(notes / "note.txt")
+pid, m, before = spawn_prompt(["OffsiteA", "OffsiteB"])
+first = read_until(m, b"[Ctrl+W]", timeout=2.0)
+if b"[Ctrl+W]" not in first:
+    os.write(m, b"\x04")
+    finish(pid, m)
+check("set name offers write", b"[Ctrl+W]" in first, repr(first))
+os.write(m, b"O\x17")
+saved = read_until(m, b"note saved:")
+check("Ctrl+W saves a note", b"note saved:" in saved, repr(saved))
+repeat = saved.split(b"note saved:", 1)[1]
+if b"[Ctrl+W]" not in repeat:
+    repeat += read_until(m, b"[Ctrl+W]")
+check("Ctrl+W asks again", b"[Ctrl+W]" in repeat, repr(repeat))
+os.write(m, b"\tA\r")
+rc, tail, after = finish(pid, m)
+check("Tab still completes the draft after writing", rc == 0 and b"__ANS=OffsiteA__" in tail, repr((rc, tail)))
+check("write saved the editor text", (notes / "note.txt").read_text() == "Review disk sets before proceeding\n")
+check("tty restored after writing", after == before, repr((before, after)))
+
+pid, m, before = spawn_prompt(["OffsiteA"])
+read_until(m, b"[Ctrl+W]")
+os.write(m, b"OffsiteA\x1b")
+rc, tail, after = finish(pid, m)
+check("Esc backs out without submitting the set", rc == 3 and b"__ANS=__" in tail, repr((rc, tail)))
+check("tty restored after backing out", after == before, repr((before, after)))
+
+# A confirmation still requires a submitted yes and refuses a piped yes.
+confirm_body = r'. "$1"; confirm "PROCEED?"; exit $?'
+for typed, expected in [(b"y\r", 0), (b"yes\r", 0), (b"\r", 1), (b"yes\x1b", 3)]:
+    pid, m, _ = spawn_prompt([], confirm_body)
+    check("confirmation offers write and back", b"[Ctrl+W]" in read_until(m, b"[Ctrl+W]"))
+    os.write(m, typed)
+    rc, tail, _ = finish(pid, m)
+    check(f"confirmation {typed!r}", rc == expected, repr((rc, tail)))
+detached = subprocess.run(
+    ["/bin/dash", "-c", confirm_body, tool, lib],
+    input=b"yes\n", capture_output=True, start_new_session=True, timeout=5,
+)
+check("confirmation refuses piped yes without a tty",
+      detached.returncode == 2 and b"no terminal" in detached.stderr, repr(detached))
 PY_EOF
     if python3 "$_T/pty_tab.py" "$_T/optsets_lib.sh" "$_T_SELF" > "$_T/pty_out" 2> "$_T/pty_err"; then
-        _t_ok "pty Tab completion: LCP, single-Tab beep, Tab-Tab list + 20-cap + redraw, numbered pick, Ctrl-C tty restore, baseline launch write/back and Return"
+        _t_ok "pty prompts: launch, Tab completion, literal names, write, back, Ctrl-C and confirmation"
     else
-        _t_fail "pty Tab completion failed [rc $?]"
+        _t_fail "pty prompts failed [rc $?]"
         sed 's/^/        /' "$_T/pty_err"
     fi
 }
@@ -13836,11 +13742,9 @@ pick_physical_disk_interactively() {
         return 1
     fi
 
-    {
-        echo
-        printf '%sChoice [1-%d, q to abort]:%s ' "${C_YELLOW}" "$_i" "${C_RESET}"
-    } >&2
-    read -r _choice || return 1
+    printf '\n' >&2
+    ask_line "Choice [1-$_i, q to abort]: " || return "$?"
+    _choice=$PROMPT_LINE
     case "$_choice" in
         q|Q|'')      errmsg "Aborted."; return 1 ;;
         *[!0-9]*)    errmsg "Invalid choice: $_choice"; return 1 ;;
@@ -14831,11 +14735,12 @@ cmd_repair() {
         [ -n "$guess_model" ]  && info "  model:  $guess_model"
         [ -n "$guess_serial" ] && info "  serial: $guess_serial"
         echo
-        printf 'Enter the disk NUMBER of the replacement drive [Enter for %s]: ' "$guess_num"
+        ask_line "Enter the disk NUMBER of the replacement drive [Return for $guess_num]: " \
+            || die "No disk number entered."
     else
-        printf 'Enter the disk NUMBER of the replacement drive (e.g. 3): '
+        ask_line "Enter the disk NUMBER of the replacement drive (e.g. 3): " || die "No disk number entered."
     fi
-    read -r disknum
+    disknum=$PROMPT_LINE
     if [ -z "$disknum" ] && [ -n "$guess" ]; then
         disknum="$guess_num"
         info "Using suggested: $guess"
@@ -15678,26 +15583,14 @@ EOF
                         continue
                     fi
                     warn "  -> name diverges from RAID (volume='$vname', old RAID='$old_name')."
-                    # while-loop is fed by a pipe, so use /dev/tty for the
-                    # interactive prompt (otherwise confirm's read would
-                    # consume the next volume line from the pipe).
-                    # If no tty is available (e.g. ssh without -t), default
-                    # to safe-skip and tell the user how to control behavior.
-                    # Note: '[ -r /dev/tty ]' lies under ssh-without-tty
-                    # (file exists but open() fails), so actually attempt
-                    # the open in a subshell.
-                    if ! ( : < /dev/tty ) 2>/dev/null; then
-                        info "  -> non-interactive (no /dev/tty); leaving volume unchanged."
-                        info "     Use 'ssh -t' to enable the prompt, --raid-only to suppress it,"
-                        info "     or rename manually: diskutil rename /dev/$vdev <new-name>"
-                    elif confirm "  Rename this volume to '$new_name' as well?" < /dev/tty; then
+                    if confirm "Rename this volume to '$new_name' as well?"; then
                         run diskutil rename "/dev/$vdev" "$new_name" \
                             || warn "  Volume rename failed for /dev/$vdev (continuing)."
                     else
                         info "  -> leaving volume name '$vname' unchanged."
                         info "     (Manual: diskutil rename /dev/$vdev <new-name>)"
                     fi
-                done
+                done || return "$?"
             fi
         fi
     fi
